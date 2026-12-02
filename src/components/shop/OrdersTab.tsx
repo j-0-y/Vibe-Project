@@ -24,10 +24,13 @@ import {
   toEnDigits,
   parseCustomerBlock,
   isActive,
+  filterOrdersForTab,
+  calculateDayTotals,
   type Zone,
+  type OrderTabFilter,
 } from "@/lib/utils";
 import { restoreInto, deductInto, reconcileStockOnOrderEdit } from "@/lib/stock";
-import type { Order, OrderItem, OrderStatus, Product } from "@/lib/types";
+import type { Order, OrderItem, OrderStatus, Product, SalesDay } from "@/lib/types";
 import { Btn, Card, Modal, Empty, inputCls, Field, Badge } from "@/components/ui";
 import ProductImg from "@/components/shared/ProductImg";
 
@@ -1201,7 +1204,7 @@ export default function OrdersTab() {
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [showQuickReply, setShowQuickReply] = useState(false);
   const [search, setSearch] = useState("");
-  const [dateFilter, setDateFilter] = useState<"today" | "yesterday" | "all" | "custom">("today");
+  const [dateFilter, setDateFilter] = useState<OrderTabFilter>("today");
   const [customDate, setCustomDate] = useState("");
   const [trackingOrder, setTrackingOrder] = useState<Order | null>(null);
   const [trackingLoading, setTrackingLoading] = useState(false);
@@ -1318,50 +1321,73 @@ export default function OrdersTab() {
     }
   };
 
-  // Filter orders by date & search
-  const filteredOrders = useMemo(() => {
-    const todayStart = db.salesDay?.start || 0;
+  const salesDayStart = db.salesDay?.start || 0;
+  const lastClosedSalesDay = db.salesDays?.[0] || null;
+
+  const todayCount = useMemo(
+    () =>
+      filterOrdersForTab(db.orders || [], {
+        filter: "today",
+        salesDayStart,
+        lastClosedSalesDay,
+      }).length,
+    [db.orders, salesDayStart, lastClosedSalesDay]
+  );
+
+  const deliveredCount = useMemo(
+    () => (db.orders || []).filter((o) => o.status === "Delivered").length,
+    [db.orders]
+  );
+
+  // Filter orders by tab, date & search
+  const filteredOrders = useMemo(
+    () =>
+      filterOrdersForTab(db.orders || [], {
+        filter: dateFilter,
+        salesDayStart,
+        lastClosedSalesDay,
+        customDate,
+        search,
+      }),
+    [db.orders, salesDayStart, lastClosedSalesDay, dateFilter, customDate, search]
+  );
+
+  const closeSalesDayFromOrders = async () => {
+    const dayOrders = (db.orders || []).filter(
+      (o) => (o.ts || 0) >= salesDayStart && o.status !== "Cancelled" && o.status !== "Returned"
+    );
+    const summary = calculateDayTotals(dayOrders, db.products || []);
+    const msg =
+      dayOrders.length === 0
+        ? "চলতি সেলস ডে-তে কোনো অর্ডার নেই। তবুও কি সেলস ডে ক্লোজ করবেন?"
+        : `আজকের সেলস ডে ক্লোজ করবেন?\nমোট অর্ডার: ${summary.orders}টি\nমোট বিক্রি: ৳${summary.sales}\nমোট লাভ: ৳${summary.profit}`;
+    if (!confirm(msg)) return;
+
     const now = Date.now();
-    const oneDayMs = 86400000;
+    const closedDay: SalesDay = {
+      id: uid(),
+      start: salesDayStart,
+      end: now,
+      orders: summary.orders,
+      sales: summary.sales,
+      cogs: summary.cogs,
+      delivery: summary.delivery,
+      profit: summary.profit,
+    };
 
-    return (db.orders || []).filter((o) => {
-      // 1. Date Filter
-      const ots = o.ts || 0;
-      if (dateFilter === "today") {
-        if (todayStart > 0 && ots < todayStart) return false;
-      } else if (dateFilter === "yesterday") {
-        if (todayStart > 0) {
-          if (ots >= todayStart || ots < todayStart - oneDayMs) return false;
-        }
-      } else if (dateFilter === "custom" && customDate) {
-        const orderDateStr = new Date(ots).toISOString().slice(0, 10);
-        if (orderDateStr !== customDate) return false;
-      }
-
-      // 2. Search Query
-      if (search.trim()) {
-        const q = search.toLowerCase();
-        const hay = (
-          o.id +
-          " " +
-          o.customer +
-          " " +
-          o.phone +
-          " " +
-          o.address +
-          " " +
-          (o.steadfastId || "") +
-          " " +
-          (o.trackingCode || "") +
-          " " +
-          o.items.map((it) => it.productName).join(" ")
-        ).toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-
-      return true;
+    await mutateAndSync((d) => {
+      d.salesDays = d.salesDays || [];
+      d.salesDays.unshift(closedDay);
+      d.salesDay = { start: now };
+      d.moves.unshift({
+        id: uid(),
+        date: todayBn(),
+        text: `🌙 সেলস ডে সমাপ্ত: ${summary.orders} অর্ডার, বিক্রি ৳${summary.sales}, লাভ ৳${summary.profit}`,
+      });
     });
-  }, [db.orders, db.salesDay?.start, dateFilter, customDate, search]);
+
+    notify("সেলস ডে সমাপ্ত!", "আজকের সেলস ডে ক্লোজ করে নতুন দিনের হিসাব শুরু করা হয়েছে ✅");
+  };
 
   const updateOrderStatus = async (o: Order, newStatus: OrderStatus) => {
     if (newStatus === "Returned" && o.status !== "Returned") {
@@ -1496,7 +1522,7 @@ export default function OrdersTab() {
               dateFilter === "today" ? "bg-amber-800 text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200"
             }`}
           >
-            আজ
+            আজ ({todayCount})
           </button>
           <button
             onClick={() => setDateFilter("yesterday")}
@@ -1505,6 +1531,16 @@ export default function OrdersTab() {
             }`}
           >
             গতকাল
+          </button>
+          <button
+            onClick={() => setDateFilter("delivered")}
+            className={`px-3 py-1.5 rounded-lg font-bold shrink-0 transition-colors cursor-pointer ${
+              dateFilter === "delivered"
+                ? "bg-emerald-700 text-white"
+                : "bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+            }`}
+          >
+            ডেলিভারড ✅ ({deliveredCount})
           </button>
           <button
             onClick={() => setDateFilter("all")}
@@ -1523,6 +1559,21 @@ export default function OrdersTab() {
             তারিখ
           </button>
         </div>
+
+        {dateFilter === "today" && (
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-amber-50/70 border border-amber-200/80 px-2.5 py-1.5 rounded-xl text-[11px]">
+            <span className="text-amber-950 font-semibold">
+              🌅 চলতি সেলস ডে {salesDayStart ? `(শুরু: ${new Date(salesDayStart).toLocaleTimeString("bn-BD", { hour: "numeric", minute: "2-digit" })})` : ""} • ডেলিভারড ছাড়া চলমান অর্ডার
+            </span>
+            <button
+              type="button"
+              onClick={closeSalesDayFromOrders}
+              className="px-2.5 py-1 rounded-lg bg-stone-800 hover:bg-stone-900 text-white font-bold cursor-pointer shrink-0"
+            >
+              🌙 দিন ক্লোজ করুন
+            </button>
+          </div>
+        )}
 
         {dateFilter === "custom" && (
           <input

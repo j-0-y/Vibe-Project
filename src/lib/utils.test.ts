@@ -11,9 +11,13 @@ import {
   getZoneDeliveryFee,
   calculateOrderCod,
   mapSteadfastDeliveryStatus,
+  filterOrdersForTab,
+  calculateBagProfitBreakdown,
+  calculateVariantSalesReport,
+  getSoldQtyByVariant,
 } from "./utils.ts";
 import { restoreInto, deductInto, reconcileStockOnOrderEdit } from "./stock.ts";
-import type { ShopData, Product } from "./types.ts";
+import type { ShopData, Product, Order } from "./types.ts";
 
 test("toEnDigits converts Bengali digits to English digits", () => {
   assert.equal(toEnDigits("০১৭১২৩৪৫৬৭৮"), "01712345678");
@@ -237,3 +241,393 @@ test("reconcileStockOnOrderEdit adjusts variant inventory cleanly across qty and
   assert.equal(shop.products[0].variants[0].qty, 9);
   assert.equal(shop.products[0].variants[1].qty, 5);
 });
+
+test("filterOrdersForTab keeps only open sales-day non-Delivered orders in Today tab and separates Delivered tab", () => {
+  const day1Start = 1_700_000_000_000;
+  const day1Close = 1_700_050_000_000;
+  const orders: Order[] = [
+    {
+      id: "ORD-OLD-PENDING",
+      ts: day1Start + 1000,
+      date: "d1",
+      customer: "Old Pending",
+      phone: "01711111111",
+      address: "Dhaka",
+      items: [],
+      total: 800,
+      status: "Pending",
+      payment: "COD",
+    },
+    {
+      id: "ORD-NEW-DELIVERED",
+      ts: day1Close + 1000,
+      date: "d2",
+      customer: "New Delivered",
+      phone: "01722222222",
+      address: "Dhaka",
+      items: [],
+      total: 900,
+      status: "Delivered",
+      payment: "COD",
+    },
+    {
+      id: "ORD-NEW-SHIPPED",
+      ts: day1Close + 2000,
+      date: "d2",
+      customer: "New Shipped",
+      phone: "01733333333",
+      address: "Dhaka",
+      items: [],
+      total: 1000,
+      status: "Shipped",
+      payment: "COD",
+    },
+  ];
+
+  // Today tab after sales day close: must exclude closed-day ORD-OLD-PENDING AND exclude ORD-NEW-DELIVERED
+  const todayList = filterOrdersForTab(orders, {
+    filter: "today",
+    salesDayStart: day1Close,
+    lastClosedSalesDay: { start: day1Start, end: day1Close },
+  });
+  assert.deepEqual(
+    todayList.map((o) => o.id),
+    ["ORD-NEW-SHIPPED"]
+  );
+
+  // Yesterday tab shows orders from the last closed sales day
+  const yesterdayList = filterOrdersForTab(orders, {
+    filter: "yesterday",
+    salesDayStart: day1Close,
+    lastClosedSalesDay: { start: day1Start, end: day1Close },
+  });
+  assert.deepEqual(
+    yesterdayList.map((o) => o.id),
+    ["ORD-OLD-PENDING"]
+  );
+
+  // Delivered tab shows Delivered orders
+  const deliveredList = filterOrdersForTab(orders, {
+    filter: "delivered",
+    salesDayStart: day1Close,
+  });
+  assert.deepEqual(
+    deliveredList.map((o) => o.id),
+    ["ORD-NEW-DELIVERED"]
+  );
+
+  // All tab keeps everything
+  const allList = filterOrdersForTab(orders, {
+    filter: "all",
+    salesDayStart: day1Close,
+  });
+  assert.equal(allList.length, 3);
+});
+
+test("calculateBagProfitBreakdown computes bag-wise total sell and profit from buying & selling price excluding delivery", () => {
+  const products: Product[] = [
+    {
+      id: "p1",
+      name: "Party Bag",
+      code: "PB-01",
+      cat: "হ্যান্ডব্যাগ",
+      buy: 400,
+      sell: 800,
+      low: 2,
+      variants: [{ id: "v1", size: "Standard", color: "Black", qty: 5 }],
+    },
+    {
+      id: "p2",
+      name: "Tote Bag",
+      code: "TB-02",
+      cat: "টোট ব্যাগ",
+      buy: 500,
+      sell: 950,
+      low: 2,
+      variants: [{ id: "v2", size: "Standard", color: "Brown", qty: 5 }],
+    },
+  ];
+
+  const orders: Order[] = [
+    {
+      id: "ORD-1",
+      ts: 1_700_000_001_000,
+      date: "d1",
+      customer: "Ayesha",
+      phone: "01711111111",
+      address: "Dhaka",
+      dcharge: 140,
+      cod: 940, // 800 + 140 delivery -> delivery must be ignored
+      total: 800,
+      status: "Delivered",
+      payment: "COD",
+      items: [
+        {
+          productId: "p1",
+          variantId: "v1",
+          productName: "Party Bag",
+          variantLabel: "Black",
+          qty: 1,
+          price: 800,
+          buy: 400,
+        },
+      ],
+    },
+    {
+      id: "ORD-2",
+      ts: 1_700_000_002_000,
+      date: "d1",
+      customer: "Mim",
+      phone: "01722222222",
+      address: "Dhaka",
+      dcharge: 80,
+      cod: 1680,
+      total: 1600,
+      status: "Shipped",
+      payment: "COD",
+      items: [
+        {
+          productId: "p1",
+          variantId: "v1",
+          productName: "Party Bag",
+          variantLabel: "Black",
+          qty: 2,
+          price: 800,
+          buy: 400,
+        },
+      ],
+    },
+    {
+      id: "ORD-CANCELLED",
+      ts: 1_700_000_003_000,
+      date: "d1",
+      customer: "Cancel User",
+      phone: "01733333333",
+      address: "Dhaka",
+      dcharge: 80,
+      cod: 1030,
+      total: 950,
+      status: "Cancelled",
+      payment: "COD",
+      items: [
+        {
+          productId: "p2",
+          variantId: "v2",
+          productName: "Tote Bag",
+          variantLabel: "Brown",
+          qty: 1,
+          price: 950,
+          buy: 500,
+        },
+      ],
+    },
+  ];
+
+  const res = calculateBagProfitBreakdown(orders, products);
+  assert.equal(res.rows.length, 1); // Cancelled order excluded
+  assert.equal(res.rows[0].productId, "p1");
+  assert.equal(res.rows[0].qtySold, 3);
+  assert.equal(res.rows[0].ordersCount, 2);
+  assert.equal(res.rows[0].totalSell, 2400); // 3 * 800 (no delivery)
+  assert.equal(res.rows[0].totalBuy, 1200); // 3 * 400
+  assert.equal(res.rows[0].totalProfit, 1200); // 2400 - 1200
+  assert.equal(res.totals.totalSell, 2400);
+  assert.equal(res.totals.totalProfit, 1200);
+});
+
+test("calculateVariantSalesReport and getSoldQtyByVariant compute color-specific sales, profit, and variant photo", () => {
+  const products: Product[] = [
+    {
+      id: "p1",
+      name: "Tote Bag",
+      code: "TB-1",
+      cat: "টোট ব্যাগ",
+      buy: 400,
+      sell: 800,
+      low: 2,
+      img: "main.jpg",
+      variants: [
+        { id: "v_black", size: "স্ট্যান্ডার্ড", color: "কালো", qty: 5, img: "black.jpg" },
+        { id: "v_white", size: "স্ট্যান্ডার্ড", color: "সাদা", qty: 3, img: "white.jpg" },
+      ],
+    },
+  ];
+
+  const orders: Order[] = [
+    {
+      id: "ORD-1",
+      ts: 1_700_000_001_000,
+      date: "d1",
+      customer: "Nusrat",
+      phone: "01711111111",
+      address: "Dhaka",
+      dcharge: 80,
+      cod: 880,
+      total: 800,
+      status: "Delivered",
+      payment: "COD",
+      items: [
+        {
+          productId: "p1",
+          variantId: "v_black",
+          productName: "Tote Bag",
+          variantLabel: "কালো (স্ট্যান্ডার্ড)",
+          qty: 1,
+          price: 800,
+          buy: 400,
+          img: "black.jpg",
+        },
+      ],
+    },
+    {
+      id: "ORD-2",
+      ts: 1_700_000_002_000,
+      date: "d2",
+      customer: "Riya",
+      phone: "01722222222",
+      address: "Sylhet",
+      dcharge: 140,
+      cod: 1840,
+      total: 1700,
+      status: "Shipped",
+      payment: "COD",
+      items: [
+        {
+          productId: "p1",
+          variantId: "v_white",
+          productName: "Tote Bag",
+          variantLabel: "সাদা (স্ট্যান্ডার্ড)",
+          qty: 2,
+          price: 850,
+          buy: 400,
+          img: "white.jpg",
+        },
+      ],
+    },
+    {
+      id: "ORD-CANCELLED",
+      ts: 1_700_000_003_000,
+      date: "d3",
+      customer: "Cancel",
+      phone: "01733333333",
+      address: "Dhaka",
+      total: 800,
+      status: "Cancelled",
+      payment: "COD",
+      items: [
+        {
+          productId: "p1",
+          variantId: "v_black",
+          productName: "Tote Bag",
+          variantLabel: "কালো (স্ট্যান্ডার্ড)",
+          qty: 1,
+          price: 800,
+          buy: 400,
+        },
+      ],
+    },
+  ];
+
+  const soldCounts = getSoldQtyByVariant(orders, products[0]);
+  assert.equal(soldCounts.v_black, 1);
+  assert.equal(soldCounts.v_white, 2);
+
+  // White color report uses white.jpg and calculates only white's buy vs sell (no delivery)
+  const whiteRep = calculateVariantSalesReport(orders, products, {
+    productId: "p1",
+    variantId: "v_white",
+  });
+  assert.ok(whiteRep);
+  assert.equal(whiteRep.img, "white.jpg");
+  assert.equal(whiteRep.qtySold, 2);
+  assert.equal(whiteRep.totalSell, 1700);
+  assert.equal(whiteRep.totalBuy, 800);
+  assert.equal(whiteRep.totalProfit, 900);
+  assert.equal(whiteRep.sales.length, 1);
+
+  // All colors of p1 aggregates black + white (excluding cancelled)
+  const allColorsRep = calculateVariantSalesReport(orders, products, {
+    productId: "p1",
+    variantId: "__all__",
+  });
+  assert.ok(allColorsRep);
+  assert.equal(allColorsRep.img, "main.jpg");
+  assert.equal(allColorsRep.qtySold, 3);
+  assert.equal(allColorsRep.totalSell, 2500);
+  assert.equal(allColorsRep.totalBuy, 1200);
+  assert.equal(allColorsRep.totalProfit, 1300);
+});
+
+test("calculateVariantSalesReport does not cross-match duplicate color names with distinct variantIds", () => {
+  const products: Product[] = [
+    {
+      id: "boro_tote",
+      name: "বড় টোট ব্যাগ",
+      code: "১০০-১",
+      cat: "টোট ব্যাগ",
+      buy: 450,
+      sell: 950,
+      low: 2,
+      img: "main_brown.jpg",
+      variants: [
+        { id: "v_tan_black", size: "স্ট্যান্ডার্ড", color: "ট্যান (Tan)", qty: 2, img: "tan_black.jpg" },
+        { id: "v_tan_leopard", size: "স্ট্যান্ডার্ড", color: "ট্যান (Tan)", qty: 1, img: "tan_leopard.jpg" },
+      ],
+    },
+  ];
+
+  const orders: Order[] = [
+    {
+      id: "BG-9220",
+      ts: 1_796_000_000_000,
+      date: "২ ডিসে, ২০২৬",
+      customer: "Jannatul",
+      phone: "01600000000",
+      address: "Dhaka",
+      dcharge: 80,
+      cod: 1030,
+      total: 950,
+      status: "Shipped",
+      payment: "COD",
+      items: [
+        {
+          productId: "boro_tote",
+          variantId: "v_tan_leopard",
+          productName: "বড় টোট ব্যাগ",
+          variantLabel: "ট্যান (Tan) (স্ট্যান্ডার্ড)",
+          qty: 1,
+          price: 950,
+          buy: 450,
+          img: "tan_leopard.jpg",
+        },
+      ],
+    },
+  ];
+
+  const soldCounts = getSoldQtyByVariant(orders, products[0]);
+  assert.equal(soldCounts.v_tan_black || 0, 0);
+  assert.equal(soldCounts.v_tan_leopard, 1);
+
+  const zeroVariantRep = calculateVariantSalesReport(orders, products, {
+    productId: "boro_tote",
+    variantId: "v_tan_black",
+  });
+  assert.ok(zeroVariantRep);
+  assert.equal(zeroVariantRep.img, "tan_black.jpg");
+  assert.equal(zeroVariantRep.qtySold, 0);
+  assert.equal(zeroVariantRep.totalSell, 0);
+  assert.equal(zeroVariantRep.totalProfit, 0);
+  assert.equal(zeroVariantRep.sales.length, 0);
+
+  const soldVariantRep = calculateVariantSalesReport(orders, products, {
+    productId: "boro_tote",
+    variantId: "v_tan_leopard",
+  });
+  assert.ok(soldVariantRep);
+  assert.equal(soldVariantRep.img, "tan_leopard.jpg");
+  assert.equal(soldVariantRep.qtySold, 1);
+  assert.equal(soldVariantRep.totalSell, 950);
+  assert.equal(soldVariantRep.totalProfit, 500);
+  assert.equal(soldVariantRep.sales.length, 1);
+});
+

@@ -494,3 +494,377 @@ export const BAG_SIZES = [
   "লেদার স্ট্র্যাপ",
   "চেইন স্ট্র্যাপ",
 ];
+
+export type OrderTabFilter = "today" | "yesterday" | "delivered" | "all" | "custom";
+
+export function isGoodOrder(o?: Order | null): boolean {
+  return Boolean(o && o.status !== "Cancelled" && o.status !== "Returned");
+}
+
+export function localDateKey(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function filterOrdersForTab(
+  orders: Order[],
+  opts: {
+    filter: OrderTabFilter;
+    salesDayStart?: number;
+    lastClosedSalesDay?: { start: number; end: number } | null;
+    customDate?: string;
+    search?: string;
+    now?: number;
+  }
+): Order[] {
+  const {
+    filter,
+    salesDayStart = 0,
+    lastClosedSalesDay = null,
+    customDate = "",
+    search = "",
+    now = Date.now(),
+  } = opts;
+  const oneDayMs = 86400000;
+  const dNow = new Date(now);
+  const startOfCalToday = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate()).getTime();
+  const startOfCalYesterday = startOfCalToday - oneDayMs;
+  const q = search.trim().toLowerCase();
+
+  return (orders || []).filter((o) => {
+    const ots = +(o.ts || 0);
+
+    if (filter === "today") {
+      // Never show Delivered orders in Today tab; keep only current open sales-day orders
+      if (o.status === "Delivered") return false;
+      if (salesDayStart > 0 && ots < salesDayStart) return false;
+    } else if (filter === "yesterday") {
+      if (lastClosedSalesDay && lastClosedSalesDay.end > 0) {
+        if (ots < lastClosedSalesDay.start || ots >= lastClosedSalesDay.end) return false;
+      } else if (salesDayStart > 0) {
+        if (ots >= salesDayStart || ots < salesDayStart - oneDayMs) return false;
+      } else {
+        if (ots < startOfCalYesterday || ots >= startOfCalToday) return false;
+      }
+    } else if (filter === "delivered") {
+      if (o.status !== "Delivered") return false;
+    } else if (filter === "custom" && customDate) {
+      if (!ots || localDateKey(ots) !== customDate) return false;
+    }
+
+    if (q) {
+      const hay = (
+        o.id +
+        " " +
+        o.customer +
+        " " +
+        o.phone +
+        " " +
+        o.address +
+        " " +
+        (o.steadfastId || "") +
+        " " +
+        (o.trackingCode || "") +
+        " " +
+        (o.items || []).map((it) => it.productName).join(" ")
+      ).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+
+    return true;
+  });
+}
+
+export function calculateDayTotals(orders: Order[], products: Product[]) {
+  let ordersN = 0;
+  let sales = 0;
+  let cogs = 0;
+  let delivery = 0;
+
+  for (const o of orders) {
+    if (!isGoodOrder(o)) continue;
+    ordersN++;
+    sales += Math.max(0, codOf(o));
+    delivery += (o.charge != null ? o.charge : o.dcost) || 0;
+    for (const it of o.items || []) {
+      cogs += buyOf(it, products) * (+it.qty || 0);
+    }
+  }
+
+  return {
+    orders: ordersN,
+    sales,
+    cogs,
+    delivery,
+    profit: sales - cogs - delivery,
+  };
+}
+
+export interface BagProfitRow {
+  productId: string;
+  productName: string;
+  code: string;
+  img?: string;
+  qtySold: number;
+  ordersCount: number;
+  avgBuy: number;
+  avgSell: number;
+  totalSell: number;
+  totalBuy: number;
+  totalProfit: number;
+}
+
+export interface BagProfitSummary {
+  rows: BagProfitRow[];
+  totals: {
+    qtySold: number;
+    totalSell: number;
+    totalBuy: number;
+    totalProfit: number;
+  };
+}
+
+export function calculateBagProfitBreakdown(
+  orders: Order[],
+  products: Product[]
+): BagProfitSummary {
+  const byProd = new Map<
+    string,
+    {
+      productId: string;
+      productName: string;
+      code: string;
+      img?: string;
+      qtySold: number;
+      orderIds: Set<string>;
+      totalSell: number;
+      totalBuy: number;
+    }
+  >();
+
+  for (const o of orders || []) {
+    if (!isGoodOrder(o)) continue;
+    for (const it of o.items || []) {
+      const qty = Math.max(0, Number(it.qty) || 0);
+      if (qty <= 0) continue;
+
+      const prod = (products || []).find((p) => p.id === it.productId);
+      const key = it.productId || `name:${it.productName}`;
+      const unitSell = Math.max(0, Number(it.price) || 0);
+      const unitBuy = Math.max(0, buyOf(it, products || []));
+
+      let entry = byProd.get(key);
+      if (!entry) {
+        entry = {
+          productId: it.productId || key,
+          productName: prod?.name || it.productName || "অজানা ব্যাগ",
+          code: prod?.code || "",
+          img: prod?.img || it.img,
+          qtySold: 0,
+          orderIds: new Set<string>(),
+          totalSell: 0,
+          totalBuy: 0,
+        };
+        byProd.set(key, entry);
+      }
+
+      if (!entry.img && (it.img || prod?.img)) {
+        entry.img = prod?.img || it.img;
+      }
+
+      entry.qtySold += qty;
+      entry.orderIds.add(o.id);
+      entry.totalSell += unitSell * qty;
+      entry.totalBuy += unitBuy * qty;
+    }
+  }
+
+  let totalQty = 0;
+  let grandSell = 0;
+  let grandBuy = 0;
+
+  const rows: BagProfitRow[] = Array.from(byProd.values())
+    .map((e) => {
+      const totalProfit = e.totalSell - e.totalBuy;
+      totalQty += e.qtySold;
+      grandSell += e.totalSell;
+      grandBuy += e.totalBuy;
+      return {
+        productId: e.productId,
+        productName: e.productName,
+        code: e.code,
+        img: e.img,
+        qtySold: e.qtySold,
+        ordersCount: e.orderIds.size,
+        avgBuy: e.qtySold > 0 ? Math.round(e.totalBuy / e.qtySold) : 0,
+        avgSell: e.qtySold > 0 ? Math.round(e.totalSell / e.qtySold) : 0,
+        totalSell: e.totalSell,
+        totalBuy: e.totalBuy,
+        totalProfit,
+      };
+    })
+    .sort((a, b) => b.totalProfit - a.totalProfit || b.totalSell - a.totalSell);
+
+  return {
+    rows,
+    totals: {
+      qtySold: totalQty,
+      totalSell: grandSell,
+      totalBuy: grandBuy,
+      totalProfit: grandSell - grandBuy,
+    },
+  };
+}
+
+export interface VariantSalesLine {
+  orderId: string;
+  date: string;
+  customer: string;
+  status: Order["status"];
+  variantLabel: string;
+  qty: number;
+  unitSell: number;
+  unitBuy: number;
+  lineSell: number;
+  lineBuy: number;
+  lineProfit: number;
+}
+
+export interface VariantSalesReport {
+  productId: string;
+  productName: string;
+  code: string;
+  colorLabel: string;
+  img?: string;
+  qtySold: number;
+  ordersCount: number;
+  avgBuy: number;
+  avgSell: number;
+  totalSell: number;
+  totalBuy: number;
+  totalProfit: number;
+  sales: VariantSalesLine[];
+}
+
+export function getSoldQtyByVariant(
+  orders: Order[],
+  product?: Product | null
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  if (!product) return counts;
+  for (const o of orders || []) {
+    if (!isGoodOrder(o)) continue;
+    for (const it of o.items || []) {
+      if (it.productId !== product.id) continue;
+      const qty = Math.max(0, Number(it.qty) || 0);
+      if (qty <= 0) continue;
+      let vid = it.variantId;
+      if (!product.variants.some((v) => v.id === vid)) {
+        const lbl = (it.variantLabel || "").toLowerCase().trim();
+        const byLabel = product.variants.find(
+          (v) => `${v.color} (${v.size})`.toLowerCase().trim() === lbl
+        );
+        if (byLabel) vid = byLabel.id;
+      }
+      if (vid) counts[vid] = (counts[vid] || 0) + qty;
+    }
+  }
+  return counts;
+}
+
+export function calculateVariantSalesReport(
+  orders: Order[],
+  products: Product[],
+  opts: { productId: string; variantId: string }
+): VariantSalesReport | null {
+  const { productId, variantId } = opts;
+  if (!productId) return null;
+
+  const product = (products || []).find((p) => p.id === productId);
+  if (!product) return null;
+
+  const isAllColors = !variantId || variantId === "__all__";
+  const variant = !isAllColors
+    ? product.variants.find((v) => v.id === variantId)
+    : undefined;
+  const knownVariantIds = new Set(product.variants.map((v) => v.id));
+  const expectedLabel = variant
+    ? `${variant.color} (${variant.size})`.toLowerCase().trim()
+    : "";
+
+  let qtySold = 0;
+  let totalSell = 0;
+  let totalBuy = 0;
+  let matchedImg = "";
+  const orderIds = new Set<string>();
+  const sales: VariantSalesLine[] = [];
+
+  for (const o of orders || []) {
+    if (!isGoodOrder(o)) continue;
+    for (const it of o.items || []) {
+      if (it.productId !== productId) continue;
+      if (!isAllColors) {
+        const matchId = it.variantId === variantId;
+        const belongsToAnotherVariant = Boolean(
+          it.variantId && knownVariantIds.has(it.variantId)
+        );
+        const matchLbl =
+          !belongsToAnotherVariant &&
+          Boolean(expectedLabel) &&
+          (it.variantLabel || "").toLowerCase().trim() === expectedLabel;
+        if (!matchId && !matchLbl) continue;
+      }
+
+      const qty = Math.max(0, Number(it.qty) || 0);
+      if (qty <= 0) continue;
+
+      const unitSell = Math.max(0, Number(it.price) || 0);
+      const unitBuy = Math.max(0, buyOf(it, products || []));
+      const lineSell = unitSell * qty;
+      const lineBuy = unitBuy * qty;
+
+      if (!matchedImg && it.img) matchedImg = it.img;
+      qtySold += qty;
+      totalSell += lineSell;
+      totalBuy += lineBuy;
+      orderIds.add(o.id);
+
+      sales.push({
+        orderId: o.id,
+        date: o.date || "",
+        customer: o.customer || "",
+        status: o.status,
+        variantLabel: it.variantLabel || "",
+        qty,
+        unitSell,
+        unitBuy,
+        lineSell,
+        lineBuy,
+        lineProfit: lineSell - lineBuy,
+      });
+    }
+  }
+
+  return {
+    productId: product.id,
+    productName: product.name,
+    code: product.code || "",
+    colorLabel: variant ? `${variant.color} (${variant.size})` : "সব কালার (মোট)",
+    img: isAllColors
+      ? product.img || matchedImg
+      : variant?.img || matchedImg || product.img,
+    qtySold,
+    ordersCount: orderIds.size,
+    avgBuy: qtySold > 0 ? Math.round(totalBuy / qtySold) : product.buy || 0,
+    avgSell: qtySold > 0 ? Math.round(totalSell / qtySold) : product.sell || 0,
+    totalSell,
+    totalBuy,
+    totalProfit: totalSell - totalBuy,
+    sales,
+  };
+}
+
+
