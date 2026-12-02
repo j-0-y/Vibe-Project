@@ -179,13 +179,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     (fn: (d: ShopData) => void) => {
       hasLocalEdits.current = true;
       const now = Date.now();
-      setDb((prev) => {
-        const copy: ShopData = JSON.parse(JSON.stringify(prev));
-        fn(copy);
-        persistLocal(copy, now, true);
-        dbRef.current = copy;
-        return copy;
-      });
+      const copy: ShopData = JSON.parse(JSON.stringify(dbRef.current));
+      fn(copy);
+      dbRef.current = copy;
+      persistLocal(copy, now, true);
+      setDb(copy);
 
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => {
@@ -199,13 +197,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     async (fn: (d: ShopData) => void) => {
       hasLocalEdits.current = true;
       const now = Date.now();
-      setDb((prev) => {
-        const copy: ShopData = JSON.parse(JSON.stringify(prev));
-        fn(copy);
-        persistLocal(copy, now, true);
-        dbRef.current = copy;
-        return copy;
-      });
+      const copy: ShopData = JSON.parse(JSON.stringify(dbRef.current));
+      fn(copy);
+      dbRef.current = copy;
+      persistLocal(copy, now, true);
+      setDb(copy);
       await pushNow();
     },
     [pushNow]

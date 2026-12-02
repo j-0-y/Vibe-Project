@@ -26,7 +26,7 @@ import {
   isActive,
   type Zone,
 } from "@/lib/utils";
-import { restoreInto, deductInto } from "@/lib/stock";
+import { restoreInto, deductInto, reconcileStockOnOrderEdit } from "@/lib/stock";
 import type { Order, OrderItem, OrderStatus, Product } from "@/lib/types";
 import { Btn, Card, Modal, Empty, inputCls, Field, Badge } from "@/components/ui";
 import ProductImg from "@/components/shared/ProductImg";
@@ -139,31 +139,63 @@ function QuickReply() {
   );
 }
 
-/* ---------------- Create Order Modal ---------------- */
-function CreateOrderModal({ onClose }: { onClose: () => void }) {
+/* ---------------- Create / Edit Order Modal ---------------- */
+function OrderFormModal({
+  editOrder,
+  onClose,
+}: {
+  editOrder?: Order | null;
+  onClose: () => void;
+}) {
   const { db, mutateAndSync, notify } = useShop();
+  const isEditing = Boolean(editOrder);
 
   const [pasteText, setPasteText] = useState("");
-  const [customer, setCustomer] = useState("");
-  const [phone, setPhone] = useState("");
-  const [address, setAddress] = useState("");
-  const [zone, setZone] = useState<Zone>("outside");
+  const [customer, setCustomer] = useState(() => editOrder?.customer || "");
+  const [phone, setPhone] = useState(() => editOrder?.phone || "");
+  const [address, setAddress] = useState(() => editOrder?.address || "");
+  const [zone, setZone] = useState<Zone>(() => (editOrder?.zone as Zone) || "outside");
   const [dcharge, setDcharge] = useState<number>(() =>
-    getZoneDeliveryFee(db.settings, "outside")
+    editOrder?.dcharge != null
+      ? editOrder.dcharge
+      : getZoneDeliveryFee(db.settings, (editOrder?.zone as Zone) || "outside")
   );
-  const [note, setNote] = useState("");
-  const [autoSendSteadfast, setAutoSendSteadfast] = useState(true);
+  const [note, setNote] = useState(() => editOrder?.note || "");
+  const [orderStatus, setOrderStatus] = useState<OrderStatus>(
+    () => editOrder?.status || "Pending"
+  );
+  const [payment, setPayment] = useState(
+    () => editOrder?.payment || "ক্যাশ অন ডেলিভারি (COD)"
+  );
+  const [steadfastId, setSteadfastId] = useState(() => editOrder?.steadfastId || "");
+  const [trackingCode, setTrackingCode] = useState(() => editOrder?.trackingCode || "");
+  const [autoSendSteadfast, setAutoSendSteadfast] = useState(!isEditing);
   const [busy, setBusy] = useState(false);
 
   // Selected order items
-  const [selectedItems, setSelectedItems] = useState<OrderItem[]>([]);
+  const [selectedItems, setSelectedItems] = useState<OrderItem[]>(() =>
+    editOrder?.items ? editOrder.items.map((it) => ({ ...it })) : []
+  );
   // Item selector states
-  const [pickPid, setPickPid] = useState(db.products[0]?.id || "");
+  const [pickPid, setPickPid] = useState(() => {
+    const firstItemPid = editOrder?.items?.[0]?.productId;
+    if (firstItemPid && db.products.some((p) => p.id === firstItemPid)) {
+      return firstItemPid;
+    }
+    return db.products[0]?.id || "";
+  });
   const pickedProd = db.products.find((p) => p.id === pickPid);
-  const [pickVid, setPickVid] = useState(pickedProd?.variants[0]?.id || "");
+  const [pickVid, setPickVid] = useState(() => {
+    const firstItemVid = editOrder?.items?.[0]?.variantId;
+    if (firstItemVid && pickedProd?.variants.some((v) => v.id === firstItemVid)) {
+      return firstItemVid;
+    }
+    return pickedProd?.variants[0]?.id || "";
+  });
   const pickedVar = pickedProd?.variants.find((v) => v.id === pickVid);
   const [pickPrice, setPickPrice] = useState(pickedProd?.sell?.toString() || "");
   const [pickQty, setPickQty] = useState(1);
+  const [replacingIdx, setReplacingIdx] = useState<number | null>(null);
   const [showProductPicker, setShowProductPicker] = useState(false);
   const [pickerSearch, setPickerSearch] = useState("");
 
@@ -220,6 +252,25 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
     const itemImg = pickedVar.img || pickedProd.img;
 
     const itemQty = Math.max(1, pickQty || 1);
+    const newItem: OrderItem = {
+      productId: pickedProd.id,
+      variantId: pickedVar.id,
+      productName: pickedProd.name,
+      variantLabel: `${pickedVar.color} (${pickedVar.size})`,
+      qty: itemQty,
+      price,
+      buy: pickedProd.buy,
+      img: itemImg,
+    };
+
+    if (replacingIdx !== null && selectedItems[replacingIdx]) {
+      setSelectedItems((prev) =>
+        prev.map((it, idx) => (idx === replacingIdx ? newItem : it))
+      );
+      setReplacingIdx(null);
+      return;
+    }
+
     if (existingIdx >= 0) {
       setSelectedItems((prev) =>
         prev.map((it, idx) =>
@@ -227,28 +278,70 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
         )
       );
     } else {
-      setSelectedItems((prev) => [
-        ...prev,
-        {
-          productId: pickedProd.id,
-          variantId: pickedVar.id,
-          productName: pickedProd.name,
-          variantLabel: `${pickedVar.color} (${pickedVar.size})`,
-          qty: itemQty,
-          price,
-          buy: pickedProd.buy,
-          img: itemImg,
-        },
-      ]);
+      setSelectedItems((prev) => [...prev, newItem]);
     }
+  };
+
+  const startReplacingItem = (idx: number) => {
+    const target = selectedItems[idx];
+    if (!target) return;
+    setReplacingIdx(idx);
+    const prod = db.products.find((p) => p.id === target.productId);
+    if (prod) {
+      setPickPid(prod.id);
+      const v = prod.variants.find((x) => x.id === target.variantId) || prod.variants[0];
+      setPickVid(v?.id || "");
+    }
+    setPickPrice(String(target.price ?? prod?.sell ?? 0));
+    setPickQty(Math.max(1, target.qty || 1));
+    setPickerSearch("");
+    setShowProductPicker(true);
+  };
+
+  const changeItemVariant = (idx: number, variantId: string) => {
+    setSelectedItems((prev) =>
+      prev.map((it, i) => {
+        if (i !== idx) return it;
+        const prod = db.products.find((p) => p.id === it.productId);
+        const v = prod?.variants.find((x) => x.id === variantId);
+        if (!v) return it;
+        return {
+          ...it,
+          variantId: v.id,
+          variantLabel: `${v.color} (${v.size})`,
+          img: v.img || prod?.img || it.img,
+        };
+      })
+    );
+  };
+
+  const updateItemPrice = (idx: number, price: number) => {
+    setSelectedItems((prev) =>
+      prev.map((it, i) => (i === idx ? { ...it, price: Math.max(0, price) } : it))
+    );
+  };
+
+  const updateItemQty = (idx: number, delta: number) => {
+    setSelectedItems((prev) =>
+      prev.map((it, i) => (i === idx ? { ...it, qty: Math.max(1, it.qty + delta) } : it))
+    );
   };
 
   const removeItem = (idx: number) => {
     setSelectedItems((prev) => prev.filter((_, i) => i !== idx));
+    if (replacingIdx === idx) setReplacingIdx(null);
+    else if (replacingIdx !== null && idx < replacingIdx) setReplacingIdx(replacingIdx - 1);
   };
 
   const itemsTotal = selectedItems.reduce((acc, it) => acc + it.price * it.qty, 0);
-  const [customCod, setCustomCod] = useState<string>("");
+  const [customCod, setCustomCod] = useState<string>(() => {
+    if (!editOrder || editOrder.cod == null) return "";
+    const origItemsTotal = (editOrder.items || []).reduce((a, it) => a + it.price * it.qty, 0);
+    const origDcharge =
+      editOrder.dcharge ??
+      getZoneDeliveryFee(db.settings, (editOrder.zone as Zone) || "outside");
+    return Number(editOrder.cod) !== origItemsTotal + origDcharge ? String(editOrder.cod) : "";
+  });
   const totalCod = calculateOrderCod(itemsTotal, dcharge, customCod);
 
   const runFraudCheck = async () => {
@@ -288,9 +381,87 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
 
     setBusy(true);
 
-    const orderId = "BG-" + Math.floor(1000 + Math.random() * 9000);
     const zKey = zone as "inside" | "sub" | "outside";
     const dcost = db.settings?.ship?.[zKey]?.cost ?? DEFAULT_SHIP[zKey]?.cost ?? 115;
+
+    if (isEditing && editOrder) {
+      const cleanCid = steadfastId.trim();
+      const cleanTrack = trackingCode.trim();
+      const updatedOrder: Order = {
+        ...editOrder,
+        customer: customer.trim(),
+        phone: cleanPh,
+        address: address.trim(),
+        items: selectedItems,
+        total: itemsTotal,
+        cod: totalCod,
+        zone,
+        dcost,
+        dcharge,
+        status: orderStatus,
+        statusTs: orderStatus !== editOrder.status ? Date.now() : editOrder.statusTs,
+        payment: payment.trim() || "ক্যাশ অন ডেলিভারি (COD)",
+        note: note.trim(),
+        steadfastId: cleanCid || undefined,
+        trackingCode: cleanTrack || undefined,
+      };
+
+      let steadfastSuccess = false;
+      if (!updatedOrder.steadfastId && autoSendSteadfast) {
+        try {
+          const parcelRes = await createParcel(updatedOrder);
+          if (parcelRes) {
+            updatedOrder.steadfastId = parcelRes.cid;
+            updatedOrder.trackingCode = parcelRes.tracking;
+            updatedOrder.status = "Shipped";
+            steadfastSuccess = true;
+          } else {
+            const err = steadLastError();
+            if (err) {
+              alert(
+                `⚠️ অর্ডার আপডেট হয়েছে, তবে স্টেডফাস্টে পার্সেল পাঠানো যায়নি: ${err}\n\nআপনি অর্ডারের পাশে '🚚 স্টেডফাস্টে পাঠান' বাটনে চাপ দিয়ে পাঠাতে পারবেন।`
+              );
+            }
+          }
+        } catch (err) {
+          console.warn("Steadfast send on edit failed:", err);
+        }
+      }
+
+      await mutateAndSync((d) => {
+        const idx = d.orders.findIndex((x) => x.id === editOrder.id);
+        if (idx >= 0) {
+          reconcileStockOnOrderEdit(
+            d,
+            editOrder.items || [],
+            selectedItems,
+            editOrder.status === "Returned",
+            updatedOrder.status === "Returned"
+          );
+          d.orders[idx] = updatedOrder;
+          d.moves.unshift({
+            id: uid(),
+            date: todayBn(),
+            text: `✏️ অর্ডার এডিট (${editOrder.id}): ${customer.trim()} - ${selectedItems
+              .map((it) => `${it.productName} [${it.variantLabel}] x${it.qty}`)
+              .join(", ")}`,
+          });
+        }
+      });
+
+      if (steadfastSuccess) {
+        alert(
+          `✅ অর্ডার (${editOrder.id}) আপডেট হয়েছে এবং স্টেডফাস্ট কুরিয়ারে পার্সেল বুক হয়েছে!\n\nConsignment ID: ${updatedOrder.steadfastId}\nTracking Code: ${updatedOrder.trackingCode || "N/A"}`
+        );
+      }
+
+      notify("অর্ডার আপডেট হয়েছে!", `${customer.trim()} এর অর্ডার (${editOrder.id}) এডিট করে সেভ করা হয়েছে।`);
+      setBusy(false);
+      onClose();
+      return;
+    }
+
+    const orderId = "BG-" + Math.floor(1000 + Math.random() * 9000);
 
     const newOrder: Order = {
       id: orderId,
@@ -356,8 +527,20 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <Modal title="🧾 নতুন ফেসবুক অর্ডার তৈরি করুন" onClose={onClose}>
+    <Modal
+      title={
+        isEditing && editOrder
+          ? `✏️ অর্ডার এডিট করুন (${editOrder.id})`
+          : "🧾 নতুন ফেসবুক অর্ডার তৈরি করুন"
+      }
+      onClose={onClose}
+    >
       <div className="space-y-3.5">
+        {isEditing && editOrder?.steadfastId && (
+          <div className="bg-purple-50 border border-purple-200 text-purple-950 p-2.5 rounded-xl text-[11px] font-medium">
+            ℹ️ এই অর্ডারটি স্টেডফাস্টে ইতিমধ্যে বুক করা আছে (CID: <b>{editOrder.steadfastId}</b>)। এডিট করলে আপনার অ্যাপের হিসাব ও স্টক আপডেট হবে।
+          </div>
+        )}
         {/* Smart Paste Box */}
         <div className="bg-amber-50/70 p-3 rounded-2xl border border-amber-900/20">
           <div className="flex items-center justify-between mb-1">
@@ -582,7 +765,23 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {/* Pricing, Quantity & Add Button */}
+          {/* Replace-Item Banner when swapping a selected bag */}
+          {replacingIdx !== null && selectedItems[replacingIdx] && (
+            <div className="mt-2.5 bg-amber-100 border border-amber-400 text-amber-950 p-2 rounded-xl text-[11px] font-bold flex items-center justify-between gap-2">
+              <span>
+                🔄 আইটেম #{replacingIdx + 1} ({selectedItems[replacingIdx].productName}) বদলানো হচ্ছে — উপরে ব্যাগ/কালার নির্বাচন করে নিচে চাপুন
+              </span>
+              <button
+                type="button"
+                onClick={() => setReplacingIdx(null)}
+                className="text-amber-900 underline shrink-0 cursor-pointer"
+              >
+                বাতিল
+              </button>
+            </div>
+          )}
+
+          {/* Pricing, Quantity & Add/Replace Button */}
           <div className="mt-2.5 flex items-end gap-2">
             <div className="w-28">
               <label className="text-[10px] font-bold text-stone-500 block mb-1">
@@ -609,43 +808,116 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
               />
             </div>
             <div className="flex-1">
-              <Btn small color="amber" onClick={addItem} className="w-full py-2">
-                + অর্ডারে যোগ করুন
+              <Btn
+                small
+                color={replacingIdx !== null ? "green" : "amber"}
+                onClick={addItem}
+                className="w-full py-2"
+              >
+                {replacingIdx !== null ? "🔄 এই ব্যাগ দিয়ে বদলান" : "+ অর্ডারে যোগ করুন"}
               </Btn>
             </div>
           </div>
 
-          {/* Selected Items List with Image Thumbnails */}
+          {/* Selected Items List with Image Thumbnails, Variant Swap, Price & Qty */}
           {selectedItems.length > 0 && (
-            <div className="mt-2.5 space-y-1.5 bg-stone-50 p-2.5 rounded-xl border border-stone-200">
+            <div className="mt-2.5 space-y-2 bg-stone-50 p-2.5 rounded-xl border border-stone-200">
               <span className="text-[11px] font-bold text-stone-600 block">
                 অর্ডারের ব্যাগসমূহ ({selectedItems.length}টি)
               </span>
-              {selectedItems.map((it, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center justify-between text-xs bg-white p-2 rounded-lg border border-stone-200 gap-2"
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <ProductImg src={it.img} size={56} alt={it.productName} />
-                    <div className="min-w-0 flex-1">
-                      <span className="font-bold text-stone-900 block leading-snug">
-                        {it.productName}
-                      </span>
-                      <span className="text-[11px] text-stone-600 block mt-0.5">
-                        {it.variantLabel} • <b>{it.qty} পিস</b> = <b>৳{it.price * it.qty}</b>
-                      </span>
+              {selectedItems.map((it, idx) => {
+                const matchedProd = db.products.find((p) => p.id === it.productId);
+                const isReplacingThis = replacingIdx === idx;
+                return (
+                  <div
+                    key={idx}
+                    className={`bg-white p-2.5 rounded-xl border space-y-2 ${
+                      isReplacingThis
+                        ? "border-amber-600 ring-2 ring-amber-400"
+                        : "border-stone-200"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between text-xs gap-2">
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <ProductImg src={it.img} size={56} alt={it.productName} />
+                        <div className="min-w-0 flex-1">
+                          <span className="font-bold text-stone-900 block leading-snug">
+                            {it.productName}
+                          </span>
+                          <span className="text-[11px] text-stone-600 block mt-0.5">
+                            {it.variantLabel} • <b>{it.qty} পিস</b> = <b>৳{it.price * it.qty}</b>
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`${it.productName} সরান`}
+                        onClick={() => removeItem(idx)}
+                        className="text-stone-400 hover:text-red-600 text-sm cursor-pointer p-1 shrink-0"
+                        title="আইটেম বাদ দিন"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-stone-100 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {matchedProd && matchedProd.variants.length > 0 && (
+                          <select
+                            aria-label={`${it.productName} কালার পরিবর্তন`}
+                            value={it.variantId}
+                            onChange={(e) => changeItemVariant(idx, e.target.value)}
+                            className="text-[11px] rounded-lg border border-stone-300 bg-stone-50 px-2 py-1 font-bold text-stone-800 max-w-[155px]"
+                          >
+                            {matchedProd.variants.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.color} ({v.qty})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => startReplacingItem(idx)}
+                          className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold cursor-pointer"
+                        >
+                          🔄 ব্যাগ বদলান
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <label className="text-[10px] font-bold text-stone-500">দাম ৳</label>
+                        <input
+                          type="number"
+                          aria-label={`${it.productName} একক দাম`}
+                          value={it.price}
+                          onChange={(e) => updateItemPrice(idx, +e.target.value || 0)}
+                          className="w-16 text-xs rounded-lg border border-stone-300 bg-white px-1.5 py-0.5 text-center font-bold"
+                        />
+                        <div className="flex items-center border border-stone-200 rounded-lg bg-stone-50">
+                          <button
+                            type="button"
+                            aria-label="পরিমাণ কমান"
+                            onClick={() => updateItemQty(idx, -1)}
+                            className="px-2 py-0.5 font-black text-stone-700 hover:bg-stone-200 rounded-l-lg cursor-pointer"
+                          >
+                            -
+                          </button>
+                          <span className="px-1.5 text-xs font-black text-stone-900">{it.qty}</span>
+                          <button
+                            type="button"
+                            aria-label="পরিমাণ বাড়ান"
+                            onClick={() => updateItemQty(idx, 1)}
+                            className="px-2 py-0.5 font-black text-stone-700 hover:bg-stone-200 rounded-r-lg cursor-pointer"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => removeItem(idx)}
-                    className="text-stone-400 hover:text-red-600 text-sm ml-2 cursor-pointer p-1"
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -684,6 +956,49 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
+        {/* Status, Payment & Courier Fields (full edit control) */}
+        {isEditing && (
+          <div className="grid grid-cols-2 gap-2 bg-stone-50/80 p-2.5 rounded-xl border border-stone-200">
+            <Field label="অর্ডার স্ট্যাটাস">
+              <select
+                className={inputCls}
+                value={orderStatus}
+                onChange={(e) => setOrderStatus(e.target.value as OrderStatus)}
+              >
+                {ALL_STATUS.map((st) => (
+                  <option key={st} value={st}>
+                    {BN_STATUS[st]}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="পেমেন্ট মাধ্যম">
+              <input
+                className={inputCls}
+                placeholder="ক্যাশ অন ডেলিভারি (COD)"
+                value={payment}
+                onChange={(e) => setPayment(e.target.value)}
+              />
+            </Field>
+            <Field label="Steadfast CID (ঐচ্ছিক)">
+              <input
+                className={inputCls}
+                placeholder="যেমন: 324897577"
+                value={steadfastId}
+                onChange={(e) => setSteadfastId(e.target.value)}
+              />
+            </Field>
+            <Field label="Tracking Code (ঐচ্ছিক)">
+              <input
+                className={inputCls}
+                placeholder="ট্র্যাকিং কোড"
+                value={trackingCode}
+                onChange={(e) => setTrackingCode(e.target.value)}
+              />
+            </Field>
+          </div>
+        )}
+
         {/* Note */}
         <Field label="ডেলিভারি নোট (স্টেডফাস্ট পার্সেল নোটে যাবে)">
           <input
@@ -694,24 +1009,35 @@ function CreateOrderModal({ onClose }: { onClose: () => void }) {
           />
         </Field>
 
-        {/* Auto Send to Steadfast Checkbox */}
-        <label className="flex items-center gap-2 cursor-pointer bg-amber-50/60 p-2.5 rounded-xl border border-amber-900/15">
-          <input
-            type="checkbox"
-            checked={autoSendSteadfast}
-            onChange={(e) => setAutoSendSteadfast(e.target.checked)}
-            className="w-4 h-4 text-amber-700 accent-amber-700 rounded"
-          />
-          <span className="text-xs font-bold text-stone-800">
-            🚚 সেভ করার সাথে সাথে স্টেডফাস্টে পার্সেল তৈরি করুন
-          </span>
-        </label>
+        {/* Auto Send to Steadfast Checkbox (only when not yet booked) */}
+        {!steadfastId.trim() && (
+          <label className="flex items-center gap-2 cursor-pointer bg-amber-50/60 p-2.5 rounded-xl border border-amber-900/15">
+            <input
+              type="checkbox"
+              checked={autoSendSteadfast}
+              onChange={(e) => setAutoSendSteadfast(e.target.checked)}
+              className="w-4 h-4 text-amber-700 accent-amber-700 rounded"
+            />
+            <span className="text-xs font-bold text-stone-800">
+              🚚 সেভ করার সাথে সাথে স্টেডফাস্টে পার্সেল তৈরি করুন
+            </span>
+          </label>
+        )}
 
         {/* Submit Button */}
-        <div className="pt-2">
+        <div className="pt-2 flex items-center gap-2">
           <Btn color="amber" onClick={submitOrder} disabled={busy}>
-            {busy ? "অর্ডার সেভ হচ্ছে..." : "✅ অর্ডার কনফার্ম করুন"}
+            {busy
+              ? "অর্ডার সেভ হচ্ছে..."
+              : isEditing
+              ? "💾 আপডেট সেভ করুন"
+              : "✅ অর্ডার কনফার্ম করুন"}
           </Btn>
+          {isEditing && (
+            <Btn color="gray" onClick={onClose} disabled={busy}>
+              বাতিল
+            </Btn>
+          )}
         </div>
       </div>
 
@@ -872,6 +1198,7 @@ export default function OrdersTab() {
   const isOwner = role === "owner" || role === "admin";
 
   const [isCreating, setIsCreating] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [showQuickReply, setShowQuickReply] = useState(false);
   const [search, setSearch] = useState("");
   const [dateFilter, setDateFilter] = useState<"today" | "yesterday" | "all" | "custom">("today");
@@ -1358,7 +1685,7 @@ export default function OrdersTab() {
               </div>
 
               {/* Action Buttons Bar */}
-              <div className="mt-2.5 flex items-center justify-between gap-1.5 border-t border-stone-100 pt-2 text-xs">
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2 text-xs">
                 <div className="flex items-center gap-1">
                   {!o.steadfastId && (
                     <Btn small color="green" onClick={() => dispatchToSteadfast(o)}>
@@ -1372,7 +1699,15 @@ export default function OrdersTab() {
                   )}
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1 flex-wrap justify-end">
+                  <Btn
+                    small
+                    color="amber"
+                    onClick={() => setEditingOrder(o)}
+                    aria-label={`অর্ডার ${o.id} এডিট করুন`}
+                  >
+                    ✏️ এডিট
+                  </Btn>
                   <Btn small color="gray" onClick={() => copyFacebookReply(o)}>
                     💬 রিপ্লাই কপি
                   </Btn>
@@ -1381,6 +1716,7 @@ export default function OrdersTab() {
                       onClick={() => deleteOrder(o)}
                       className="p-1.5 text-stone-400 hover:text-red-600 rounded-lg cursor-pointer"
                       title="অর্ডার মুছুন"
+                      aria-label={`অর্ডার ${o.id} মুছুন`}
                     >
                       🗑️
                     </button>
@@ -1392,8 +1728,15 @@ export default function OrdersTab() {
         </div>
       )}
 
-      {/* Create Order Modal */}
-      {isCreating && <CreateOrderModal onClose={() => setIsCreating(false)} />}
+      {/* Create / Edit Order Modal */}
+      {isCreating && <OrderFormModal onClose={() => setIsCreating(false)} />}
+      {editingOrder && (
+        <OrderFormModal
+          key={editingOrder.id}
+          editOrder={editingOrder}
+          onClose={() => setEditingOrder(null)}
+        />
+      )}
 
       {/* Live Tracking Modal (Real Steadfast API Status) */}
       {trackingOrder && (() => {

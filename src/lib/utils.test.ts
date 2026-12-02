@@ -12,7 +12,7 @@ import {
   calculateOrderCod,
   mapSteadfastDeliveryStatus,
 } from "./utils.ts";
-import { restoreInto, deductInto } from "./stock.ts";
+import { restoreInto, deductInto, reconcileStockOnOrderEdit } from "./stock.ts";
 import type { ShopData, Product } from "./types.ts";
 
 test("toEnDigits converts Bengali digits to English digits", () => {
@@ -169,4 +169,71 @@ test("mapSteadfastDeliveryStatus maps approval pending, delivered, cancelled, an
   const inTransit = mapSteadfastDeliveryStatus("pending");
   assert.equal(inTransit.orderStatus, "Shipped");
   assert.equal(inTransit.step, 2);
+});
+
+test("reconcileStockOnOrderEdit adjusts variant inventory cleanly across qty and variant changes", () => {
+  const shop: ShopData = {
+    products: [
+      {
+        id: "p1",
+        name: "Tote Bag",
+        code: "TB-01",
+        cat: "টোট ব্যাগ",
+        buy: 400,
+        sell: 800,
+        low: 2,
+        variants: [
+          { id: "v1", size: "Standard", color: "Black", qty: 9 }, // 10 -> 1 ordered -> 9
+          { id: "v2", size: "Standard", color: "Brown", qty: 5 },
+        ],
+      },
+    ],
+    orders: [],
+    moves: [],
+    ads: [],
+    salesDay: null,
+    salesDays: [],
+    monthAds: [],
+  };
+
+  const oldItems = [
+    {
+      productId: "p1",
+      variantId: "v1",
+      productName: "Tote Bag",
+      variantLabel: "Black (Standard)",
+      qty: 1,
+      price: 800,
+    },
+  ];
+  const newItems = [
+    {
+      productId: "p1",
+      variantId: "v2",
+      productName: "Tote Bag",
+      variantLabel: "Brown (Standard)",
+      qty: 2,
+      price: 800,
+    },
+  ];
+
+  // Swapping 1x Black -> 2x Brown restores Black (+1 -> 10) and deducts Brown (-2 -> 3)
+  reconcileStockOnOrderEdit(shop, oldItems, newItems, false, false);
+  assert.equal(shop.products[0].variants[0].qty, 10);
+  assert.equal(shop.products[0].variants[1].qty, 3);
+
+  // Editing an already-returned order that stays Returned must not double-restore or deduct
+  reconcileStockOnOrderEdit(shop, newItems, oldItems, true, true);
+  assert.equal(shop.products[0].variants[0].qty, 10);
+  assert.equal(shop.products[0].variants[1].qty, 3);
+
+  // Marking an active order as Returned restores oldItems (+2 Brown -> 5) without deducting newItems
+  reconcileStockOnOrderEdit(shop, newItems, oldItems, false, true);
+  assert.equal(shop.products[0].variants[1].qty, 5);
+  assert.equal(shop.products[0].variants[0].qty, 10);
+
+  // Moving a Returned order back to active deducts newItems (-1 Black -> 9)
+  reconcileStockOnOrderEdit(shop, newItems, oldItems, true, false);
+  assert.equal(shop.products[0].variants[0].qty, 9);
+  assert.equal(shop.products[0].variants[1].qty, 5);
 });

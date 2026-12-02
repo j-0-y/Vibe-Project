@@ -22,6 +22,27 @@ export function deductInto(d: ShopData, items: OrderItem[]) {
   });
 }
 
+/**
+ * Reconciles product variant stock when an existing order is edited.
+ * Handles item changes as well as transitions into/out of "Returned" status.
+ */
+export function reconcileStockOnOrderEdit(
+  d: ShopData,
+  oldItems: OrderItem[],
+  newItems: OrderItem[],
+  wasReturned = false,
+  nowReturned = wasReturned
+) {
+  if (!wasReturned && !nowReturned) {
+    restoreInto(d, oldItems);
+    deductInto(d, newItems);
+  } else if (!wasReturned && nowReturned) {
+    restoreInto(d, oldItems);
+  } else if (wasReturned && !nowReturned) {
+    deductInto(d, newItems);
+  }
+}
+
 export function incomingQtyOf(order: { incoming?: OrderItem[] | null }): number {
   return (order.incoming || []).reduce((a, t) => a + (+t.qty || 0), 0);
 }
