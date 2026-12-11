@@ -22,7 +22,9 @@ interface ShopCtx {
   mutate: (fn: (d: ShopData) => void) => void;
   mutateAndSync: (fn: (d: ShopData) => void) => Promise<void>;
   pushNow: () => Promise<void>;
-  pullNow: () => Promise<void>;
+  pullNow: () => Promise<boolean>;
+  /** দুই-মুখী সিঙ্ক: আগে cloud থেকে টানবে, তারপর নিজের data পাঠাবে */
+  syncNow: () => Promise<void>;
   resetToDemoData: () => void;
   notify: (title: string, body: string) => void;
   unread: number;
@@ -110,13 +112,29 @@ async function fetchWithTimeout(
   }
 }
 
+/** Settings-এর নিজের version timestamp — যাতে settings order data merge-এ হারিয়ে না যায়। */
+function settingsVersion(d: ShopData): number {
+  return Number((d.settings as any)?.updatedAt || 0);
+}
+
+/** কোনো mutate আসলে settings বদলালে তার নিজের timestamp বসাও। */
+function stampSettingsIfChanged(prev: ShopData, next: ShopData, ts: number) {
+  const before = (prev && prev.settings) || {};
+  const after = (next && next.settings) || {};
+  if (stableStringify(before) !== stableStringify(after)) {
+    next.settings = { ...after, updatedAt: ts } as ShopData["settings"];
+  }
+}
+
 /**
  * Remote snapshot কীভাবে apply হবে তার pure সিদ্ধান্ত:
  * - স্বাভাবিক case (remote নতুন, local dirty না, regression না): remote wholesale
  *   → add/edit/delete সব ঠিকমতো propagate হবে
  * - Behind-clock creator / local dirty / stale-snapshot regression:
- *   local base + remote-only order/product merge → কোনো data হারাবে না,
+ *   local base + remote-only order/product union → কোনো data হারাবে না,
  *   তারপর merged data cloud-এ push হবে
+ * - Settings সবসময় নিজের updatedAt অনুযায়ী আলাদাভাবে merge হয়, তাই শুধু
+ *   settings বদলালেও সেটা অন্য device-এ পৌঁছায়।
  */
 export function mergeRemoteData(
   remote: ShopData,
@@ -129,7 +147,23 @@ export function mergeRemoteData(
   const prodReg = (local.products?.length || 0) - (remote.products?.length || 0);
   const rescue = orderReg >= 2 || prodReg >= 1;
   const useLocalBase = rescue || hasLocalEdits || remoteTs < localTs;
-  if (!useLocalBase) return remote;
+
+  const remoteSettingTs = settingsVersion(remote);
+  const localSettingTs = settingsVersion(local);
+  // equal হলে normal case-এ remote, local-base case-এ local
+  const settings =
+    remoteSettingTs > localSettingTs
+      ? remote.settings
+      : localSettingTs > remoteSettingTs
+      ? local.settings
+      : useLocalBase
+      ? local.settings
+      : remote.settings;
+
+  if (!useLocalBase) {
+    return { ...remote, settings };
+  }
+
   const localOrderIds = new Set((local.orders || []).map((o) => o.id));
   const extraOrders = (remote.orders || []).filter(
     (o) => o.id && !localOrderIds.has(o.id)
@@ -138,13 +172,19 @@ export function mergeRemoteData(
   const extraProds = (remote.products || []).filter(
     (p) => p.id && !localProdIds.has(p.id)
   );
-  if (!extraOrders.length && !extraProds.length) return local;
   return {
     ...local,
-    orders: [...(local.orders || []), ...extraOrders].sort(
-      (a, b) => (b.ts || 0) - (a.ts || 0)
-    ),
-    products: [...(local.products || []), ...extraProds],
+    settings,
+    orders:
+      extraOrders.length > 0
+        ? [...(local.orders || []), ...extraOrders].sort(
+            (a, b) => (b.ts || 0) - (a.ts || 0)
+          )
+        : local.orders,
+    products:
+      extraProds.length > 0
+        ? [...(local.products || []), ...extraProds]
+        : local.products,
   };
 }
 
@@ -162,6 +202,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const lastPush = useRef(0);
   const pullingRef = useRef(false);
+  // একসাথে দুইটা push গেলে শেষেরটা আগেরটাকে overwrite করতে পারে — তাই serialize
+  const pushingRef = useRef(false);
+  const pendingPushRef = useRef(false);
   const localUpdatedAt = useRef<number>(initialLocal.current.updatedAt);
   const hasLocalEdits = useRef<boolean>(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,6 +224,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
   const pushNow = useCallback(async () => {
     if (!shopId) return;
+
+    // initial/background pull এখনো চলছে — আগে সেটা শেষ হোক, নাহলে এই device-এর
+    // পুরনো snapshot cloud-এ গিয়ে অন্য device-এর নতুন data মুছে দিতে পারে
+    if (pullingRef.current) {
+      pendingPushRef.current = true;
+      return;
+    }
+
+    // আগের push এখনো চলছে — শেষের data-ই যেন জেতে, তাই queue করি
+    if (pushingRef.current) {
+      pendingPushRef.current = true;
+      return;
+    }
+    pushingRef.current = true;
 
     if (timer.current) {
       clearTimeout(timer.current);
@@ -265,6 +322,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     } catch (e: unknown) {
       setCloudMsg("⚠️ লোকাল সেভ (ক্লাউড বাকি)");
       console.warn("Push error:", e);
+    } finally {
+      pushingRef.current = false;
+      if (pendingPushRef.current) {
+        pendingPushRef.current = false;
+        // queue করা সর্বশেষ state-টা পাঠাও
+        void pushNow();
+      }
     }
   }, [shopId]);
 
@@ -274,6 +338,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       const copy: ShopData = JSON.parse(JSON.stringify(dbRef.current));
       fn(copy);
+      stampSettingsIfChanged(dbRef.current, copy, now);
       dbRef.current = copy;
       persistLocal(copy, now, true);
       setDb(copy);
@@ -292,6 +357,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       const copy: ShopData = JSON.parse(JSON.stringify(dbRef.current));
       fn(copy);
+      stampSettingsIfChanged(dbRef.current, copy, now);
       dbRef.current = copy;
       persistLocal(copy, now, true);
       setDb(copy);
@@ -351,13 +417,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     [pushNow]
   );
 
-  const pullNow = useCallback(async () => {
+  const pullNow = useCallback(async (): Promise<boolean> => {
     if (!shopId) {
       setReady(true);
-      return;
+      return false;
     }
-    if (pullingRef.current) return; // overlap guard: slow network এ pull stack হবে না
+    if (pullingRef.current) return false; // overlap guard: slow network এ pull stack হবে না
     pullingRef.current = true;
+    let reachable = false;
 
     try {
       // Step 1: Pull shared system config (keys, URLs) across devices
@@ -367,10 +434,17 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           const cfg = await cfgRes.json();
           if (cfg && (cfg.supabase?.url || cfg.steadfast?.key || cfg.bdCourierKey)) {
             try {
-              if (cfg.steadfast) {
+              // শুধু খালি থাকলে পুরনো server config দিয়ে ভরো —
+              // cloud/Settings থেকে আসা নতুন key কখনো overwrite হবে না
+              let hasStoredKey = false;
+              try {
+                const stored = JSON.parse(localStorage.getItem("steadfast_creds") || "{}");
+                hasStoredKey = Boolean(stored.key && stored.secret);
+              } catch {}
+              if (cfg.steadfast && !hasStoredKey) {
                 localStorage.setItem("steadfast_creds", JSON.stringify(cfg.steadfast));
               }
-              if (cfg.bdCourierKey) {
+              if (cfg.bdCourierKey && !localStorage.getItem("bd_courier_api_key")) {
                 localStorage.setItem("bd_courier_api_key", cfg.bdCourierKey);
               }
               // NOTE: Supabase client reset করা যাবে না — realtime channel ভেঙে যায়
@@ -393,6 +467,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             .eq("id", shopId)
             .maybeSingle();
 
+          if (!res.error) reachable = true;
           if (!res.error && res.data && res.data.data) {
             const remoteUpdatedAt = Number(
               res.data.updated_at || (res.data.data as any)?.updated_at || 0
@@ -414,6 +489,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             8000
           );
           if (serverRes.ok) {
+            reachable = true;
             const resJson = await serverRes.json();
             if (resJson?.success && resJson?.data) {
               const remoteUpdatedAt = Number(resJson.updatedAt || resJson.data?.updated_at || 0);
@@ -460,8 +536,36 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     } finally {
       pullingRef.current = false;
       setReady(true);
+      // pull চলার সময় আটকে রাখা push এখন চালাও (সর্বশেষ merged data নিয়ে)
+      if (pendingPushRef.current && !pushingRef.current) {
+        pendingPushRef.current = false;
+        void pushNow();
+      }
     }
+    return reachable;
   }, [shopId, pushNow, applyRemoteData]);
+
+  /**
+   * Settings tab-এর "এখনই সিঙ্ক করুন" — আগে cloud থেকে টানে (অন্য device-এর
+   * settings/orders আসবে), তারপর নিজের সর্বশেষ data push করে।
+   */
+  const syncNow = useCallback(async () => {
+    setCloudMsg("🔄 ক্লাউডের সাথে সিঙ্ক হচ্ছে...");
+    let reachable = await pullNow();
+    // background pull চলছিল বলে merge হয়নি — শেষ হওয়া পর্যন্ত অপেক্ষা করে আবার টানি
+    for (let i = 0; i < 10 && !reachable && pullingRef.current; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      reachable = await pullNow();
+    }
+    if (reachable) {
+      await pushNow();
+      setCloudMsg("☁️ ক্লাউড সিঙ্ক সম্পন্ন ✅");
+      setIsCloudSynced(true);
+    } else {
+      // cloud-এ পৌঁছানো যায়নি — তবু local data push করার চেষ্টা (offline হলে local-ই থাকবে)
+      await pushNow();
+    }
+  }, [pullNow, pushNow]);
 
   const resetToDemoData = useCallback(() => {
     const fresh = getInitialSeedData();
@@ -574,6 +678,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         mutateAndSync,
         pushNow,
         pullNow,
+        syncNow,
         resetToDemoData,
         notify,
         unread,
