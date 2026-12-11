@@ -81,6 +81,29 @@ function normalize(d: any): ShopData {
   };
 }
 
+/** Network call jeno UI kokhono infinite hang na kore — sob fetch e timeout */
+async function fetchWithTimeout(
+  input: string,
+  ms = 8000,
+  init?: RequestInit
+): Promise<Response> {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  try {
+    return await fetch(input, { ...init, signal: c.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+/** Promise race with timeout fallback (request background e cholte thakbe, UI atkabena) */
+async function raceTimeout<T>(p: PromiseLike<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((res) => setTimeout(() => res(fallback), ms)),
+  ]);
+}
+
 /** Key-order insensitive stringify — Supabase JSONB key order change kore, tai content compare er jonno lagbe */
 function stableStringify(v: any): string {
   if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
@@ -107,6 +130,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const [unread, setUnread] = useState(0);
 
   const lastPush = useRef(0);
+  const pushInFlightRef = useRef<Promise<void> | null>(null);
+  const pushAgainRef = useRef(false);
+  const pullingRef = useRef(false);
   const localUpdatedAt = useRef<number>(initialLocal.current.updatedAt);
   const hasLocalEdits = useRef<boolean>(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -124,7 +150,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const pushNow = useCallback(async () => {
+  const pushOnce = useCallback(async () => {
     if (!shopId) return;
 
     if (timer.current) {
@@ -157,11 +183,16 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       if (sb) {
         for (let attempt = 0; attempt < 2 && !synced; attempt++) {
           try {
-            const res = await sb.from("shops").upsert({
-              id: shopId,
-              data: payload,
-              updated_at: now,
-            });
+            // Timeout race: network hang korleo push kokhono infinite atkabena
+            const res: any = await raceTimeout(
+              sb.from("shops").upsert({
+                id: shopId,
+                data: payload,
+                updated_at: now,
+              }),
+              8000,
+              { error: { message: "sync timeout (8s)" } } as any
+            );
             if (!res.error) {
               synced = true;
             } else {
@@ -180,13 +211,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       try {
         const serverBody = JSON.stringify({ id: shopId, data: payload, updatedAt: now });
         if (sb) {
-          void fetch("/api/shop", {
+          void fetchWithTimeout("/api/shop", 8000, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: serverBody,
           }).catch(() => {});
         } else {
-          const serverRes = await fetch("/api/shop", {
+          const serverRes = await fetchWithTimeout("/api/shop", 8000, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: serverBody,
@@ -211,6 +242,27 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       console.warn("Push error:", e);
     }
   }, [shopId]);
+
+  // Serialized push: ek somoy e ekta push, majhe notun edit hole abar push hobe.
+  // Concurrent push er race (purono data pore land) ar hang duitai thakbena.
+  const pushNow = useCallback(async () => {
+    if (pushInFlightRef.current) {
+      pushAgainRef.current = true;
+      return pushInFlightRef.current;
+    }
+    const run = (async () => {
+      do {
+        pushAgainRef.current = false;
+        await pushOnce();
+      } while (pushAgainRef.current);
+    })();
+    pushInFlightRef.current = run;
+    try {
+      await run;
+    } finally {
+      pushInFlightRef.current = null;
+    }
+  }, [pushOnce]);
 
   const mutate = useCallback(
     (fn: (d: ShopData) => void) => {
@@ -239,7 +291,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       dbRef.current = copy;
       persistLocal(copy, now, true);
       setDb(copy);
-      await pushNow();
+      // Local-first: UI kokhono network er jonno atkabena.
+      // Push background e cholbe; druto network hole 3s er moddhe complete hobe, slow hole UI age agabe.
+      const p = pushNow();
+      await Promise.race([
+        p,
+        new Promise((r) => setTimeout(r, 3000)),
+      ]);
     },
     [pushNow]
   );
@@ -249,11 +307,14 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       setReady(true);
       return;
     }
+    // Overlap guard: slow network e ekadhik pull stack hobe na
+    if (pullingRef.current) return;
+    pullingRef.current = true;
 
     try {
       // Step 1: Pull shared system config (keys, URLs) across devices
       try {
-        const cfgRes = await fetch("/api/config");
+        const cfgRes = await fetchWithTimeout("/api/config", 8000);
         if (cfgRes.ok) {
           const cfg = await cfgRes.json();
           if (cfg && (cfg.supabase?.url || cfg.steadfast?.key || cfg.bdCourierKey)) {
@@ -365,7 +426,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       // Step 3: Central server sync fallback
       if (!loadedFromRemote) {
         try {
-          const serverRes = await fetch(`/api/shop?id=${encodeURIComponent(shopId)}`);
+          const serverRes = await fetchWithTimeout(
+            `/api/shop?id=${encodeURIComponent(shopId)}`,
+            8000
+          );
           if (serverRes.ok) {
             const resJson = await serverRes.json();
             if (resJson?.success && resJson?.data) {
@@ -414,6 +478,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       console.warn("Pull error:", err);
     } finally {
+      pullingRef.current = false;
       setReady(true);
     }
   }, [shopId, pushNow]);
