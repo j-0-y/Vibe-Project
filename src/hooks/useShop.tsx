@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { getSupabase, resetSupabaseClient } from "@/lib/supabase";
+import { getSupabase } from "@/lib/supabase";
 import { uid } from "@/lib/utils";
 import { getInitialSeedData } from "@/lib/seed";
 import type { ShopData } from "@/lib/types";
@@ -81,8 +81,24 @@ function normalize(d: any): ShopData {
   };
 }
 
+/** Key-order insensitive stringify — Supabase JSONB key order change kore, tai content compare er jonno lagbe */
+function stableStringify(v: any): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map(stableStringify).join(",") + "]";
+  return (
+    "{" +
+    Object.keys(v)
+      .sort()
+      .map((k) => JSON.stringify(k) + ":" + stableStringify(v[k]))
+      .join(",") +
+    "}"
+  );
+}
+
 export function ShopProvider({ children }: { children: React.ReactNode }) {
-  const { shopId } = useAuth();
+  const { shopId: rawShopId } = useAuth();
+  // shopId khali thakle (admin login path) default shop e sync hobe — na hole device ta local-only hoye jabe
+  const shopId = rawShopId || "bag_store_1";
   const initialLocal = useRef<LocalStoreState>(loadLocal());
   const [db, setDb] = useState<ShopData>(initialLocal.current.data);
   const [ready, setReady] = useState(false);
@@ -135,40 +151,61 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         updated_at: now,
       };
 
-      // 1. Sync to central server (cross-device sync)
+      // 1. PRIMARY: Supabase cloud-e push (retry soho) — eitai cross-device source of truth
+      const sb = getSupabase();
+      let synced = false;
+      if (sb) {
+        for (let attempt = 0; attempt < 2 && !synced; attempt++) {
+          try {
+            const res = await sb.from("shops").upsert({
+              id: shopId,
+              data: payload,
+              updated_at: now,
+            });
+            if (!res.error) {
+              synced = true;
+            } else {
+              console.warn(`Supabase upsert error (attempt ${attempt + 1}):`, res.error);
+            }
+          } catch (sbErr) {
+            console.warn(`Supabase push error (attempt ${attempt + 1}):`, sbErr);
+          }
+          if (!synced && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 600));
+          }
+        }
+      }
+
+      // 2. FALLBACK: file server (Vercel-e ephemeral, tai Supabase er pore fire-and-forget)
       try {
-        await fetch("/api/shop", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: shopId, data: payload, updatedAt: now }),
-        });
+        const serverBody = JSON.stringify({ id: shopId, data: payload, updatedAt: now });
+        if (sb) {
+          void fetch("/api/shop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: serverBody,
+          }).catch(() => {});
+        } else {
+          const serverRes = await fetch("/api/shop", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: serverBody,
+          });
+          synced = serverRes.ok;
+        }
       } catch (err) {
         console.warn("Server sync error:", err);
       }
 
-      // 2. Sync to Supabase cloud
-      const sb = getSupabase();
-      if (sb) {
-        try {
-          const res = await sb.from("shops").upsert({
-            id: shopId,
-            data: payload,
-            updated_at: now,
-          });
-          if (!res.error) {
-            setCloudMsg("☁️ সুপাবেস ক্লাউডে সিঙ্ক হয়েছে ✅");
-            setIsCloudSynced(true);
-            return;
-          } else {
-            console.warn("Supabase upsert returned error:", res.error);
-          }
-        } catch (sbErr) {
-          console.warn("Supabase push error:", sbErr);
-        }
+      if (synced) {
+        hasLocalEdits.current = false;
+        setCloudMsg("☁️ ক্লাউডে সিঙ্ক হয়েছে ✅");
+        setIsCloudSynced(true);
+      } else {
+        // মিথ্যা "synced" দেখানো হবে না — dirty flag thakbe, porer pull/push e retry hobe
+        setCloudMsg("⚠️ ক্লাউড সিঙ্ক হয়নি (লোকালে সেভ আছে)");
+        setIsCloudSynced(false);
       }
-
-      setCloudMsg("☁️ ক্লাউডে সিঙ্ক হয়েছে ✅");
-      setIsCloudSynced(true);
     } catch (e: unknown) {
       setCloudMsg("⚠️ লোকাল সেভ (ক্লাউড বাকি)");
       console.warn("Push error:", e);
@@ -227,7 +264,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               if (cfg.bdCourierKey) {
                 localStorage.setItem("bd_courier_api_key", cfg.bdCourierKey);
               }
-              resetSupabaseClient();
+              // NOTE: Supabase client reset করা যাবে না — realtime channel ভেঙে যায়,
+              // instant sync বন্ধ হয়ে যায়। Creds env/permanent থেকে আসে, reset দরকার নেই।
             } catch {}
           }
         }
@@ -252,14 +290,42 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               res.data.updated_at || (res.data.data as any)?.updated_at || 0
             );
 
-            const shouldAdopt =
-              remoteUpdatedAt > localUpdatedAt.current ||
-              (!hasLocalEdits.current && localUpdatedAt.current === 0);
+            // Content-based adoption: clock skew (mobile vs PC time alada) holeo
+            // remote data local theke alada hole adopt hobe — sudhu timestamp er upor depend na.
+            const normalized = normalize(res.data.data);
+            const differs =
+              stableStringify(normalized) !== stableStringify(normalize(dbRef.current));
+            const dirtyLocalWins =
+              hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt;
 
-            if (shouldAdopt) {
+            if (!differs) {
+              if (remoteUpdatedAt > localUpdatedAt.current) {
+                localUpdatedAt.current = remoteUpdatedAt;
+              }
+              loadedFromRemote = true;
+            } else if (dirtyLocalWins) {
+              // এই device এর unsynced edit আছে যার timestamp remote এর >= — push করে জিতবে
+              void pushNow();
+              loadedFromRemote = true;
+            } else {
+              // Safety merge: এই device এ local-only order/product থাকলে (cloud এ কখনো push হয়নি)
+              // সেগুলো হারাবে না — remote এর সাথে merge করে adopt + push হবে
+              const localNorm = normalize(dbRef.current);
+              const remoteOrderIds = new Set((normalized.orders || []).map((o) => o.id));
+              const localOnlyOrders = (localNorm.orders || []).filter(
+                (o) => o.id && !remoteOrderIds.has(o.id)
+              );
+              const remoteProdIds = new Set((normalized.products || []).map((p) => p.id));
+              const localOnlyProducts = (localNorm.products || []).filter(
+                (p) => p.id && !remoteProdIds.has(p.id)
+              );
+              const hasLocalOnly = localOnlyOrders.length > 0 || localOnlyProducts.length > 0;
+              if (hasLocalOnly) {
+                normalized.orders = [...localOnlyOrders, ...(normalized.orders || [])];
+                normalized.products = [...localOnlyProducts, ...(normalized.products || [])];
+              }
               localUpdatedAt.current = remoteUpdatedAt;
               hasLocalEdits.current = false;
-              const normalized = normalize(res.data.data);
               setDb(normalized);
               persistLocal(normalized, remoteUpdatedAt, false);
               dbRef.current = normalized;
@@ -285,12 +351,10 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               setCloudMsg("☁️ সুপাবেস থেকে ডাটা সিঙ্ক হয়েছে ✅");
               setIsCloudSynced(true);
               loadedFromRemote = true;
-            } else if (hasLocalEdits.current && localUpdatedAt.current > remoteUpdatedAt) {
-              // Local changes happened on this device, push to Supabase
-              void pushNow();
-              loadedFromRemote = true;
-            } else {
-              loadedFromRemote = true;
+              if (hasLocalOnly) {
+                // Merge করা local-only data cloud এ তুলে দাও যাতে সব device পায়
+                void pushNow();
+              }
             }
           }
         } catch (sbErr) {
@@ -306,9 +370,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             const resJson = await serverRes.json();
             if (resJson?.success && resJson?.data) {
               const remoteUpdatedAt = Number(resJson.updatedAt || resJson.data?.updated_at || 0);
+              const differs =
+                stableStringify(normalize(resJson.data)) !==
+                stableStringify(normalize(dbRef.current));
               const shouldAdopt =
-                remoteUpdatedAt > localUpdatedAt.current ||
-                (!hasLocalEdits.current && localUpdatedAt.current === 0);
+                differs &&
+                !(hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt);
 
               if (shouldAdopt) {
                 localUpdatedAt.current = remoteUpdatedAt;
@@ -395,22 +462,27 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               const newShopId = (payload.new as any)?.id;
               if (newShopId && newShopId !== shopId) return;
 
-              // Don't overwrite if we just pushed in the last 2 seconds
-              if (Date.now() - lastPush.current < 2000) return;
-
               const remoteUpdatedAt = Number(
                 (payload.new as any)?.updated_at || (payload.new as any)?.data?.updated_at || 0
               );
-              if (remoteUpdatedAt > localUpdatedAt.current) {
-                const newData = (payload.new as any)?.data;
-                if (newData) {
+              const newData = (payload.new as any)?.data;
+              if (newData) {
+                // Content compare: nijer push er echo hole differs=false hobe, tai overwrite hobe na.
+                // Clock skew thakleo onno device er notun data adopt hobe.
+                const normalized = normalize(newData);
+                const differs =
+                  stableStringify(normalized) !== stableStringify(normalize(dbRef.current));
+                const dirtyLocalWins =
+                  hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt;
+                if (differs && !dirtyLocalWins) {
                   localUpdatedAt.current = remoteUpdatedAt;
                   hasLocalEdits.current = false;
-                  const normalized = normalize(newData);
                   setDb(normalized);
                   persistLocal(normalized, remoteUpdatedAt, false);
                   dbRef.current = normalized;
                   setCloudMsg("⚡ ক্লাউড থেকে ইনস্ট্যান্ট আপডেট এলো");
+                } else if (!differs && remoteUpdatedAt > localUpdatedAt.current) {
+                  localUpdatedAt.current = remoteUpdatedAt;
                 }
               }
             }
@@ -419,13 +491,13 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       } catch {}
     }
 
-    // 2. Periodic sync check (every 8 seconds for real-time multi-device sync without reload)
+    // 2. Periodic sync check (every 5 seconds — realtime miss holeo taratari milbe)
     const syncInterval = setInterval(() => {
       // Don't pull if we just pushed in the last 3 seconds
       if (Date.now() - lastPush.current > 3000) {
         void pullNow();
       }
-    }, 8000);
+    }, 5000);
 
     // 3. Window Focus & Visibility Listener (Syncs when you switch back to Laptop/Phone tab)
     const onFocus = () => {
@@ -437,14 +509,22 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     const onVisChange = () => {
       if (document.visibilityState === "visible" && Date.now() - lastPush.current > 2000) {
         void pullNow();
+      } else if (document.visibilityState === "hidden" && hasLocalEdits.current) {
+        // App background/close korar age unsynced edit cloud-e flush
+        void pushNow();
       }
     };
     document.addEventListener("visibilitychange", onVisChange);
+    const onBeforeUnload = () => {
+      if (hasLocalEdits.current) void pushNow();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
 
     return () => {
       clearInterval(syncInterval);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("beforeunload", onBeforeUnload);
       if (ch && sb) {
         try {
           void sb.removeChannel(ch);
