@@ -157,6 +157,14 @@ export interface ShopData {
   salesDay: { start: number } | null;
   salesDays: SalesDay[];
   monthAds: MonthAd[];
+  /** item id → last-modified logical timestamp (orders + products) */
+  itemTs?: Record<string, number>;
+  /** deleted item id → deletion logical timestamp (tombstone) */
+  deleted?: Record<string, number>;
+  /** salesDay/salesDays last-modified logical timestamp */
+  salesTs?: number;
+  /** sync metadata schema version */
+  syncV?: number;
 }
 
 export interface Profile {
