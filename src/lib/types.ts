@@ -71,6 +71,8 @@ export interface Order {
   liveStatus?: string;
   liveUpdate?: string;
   statusTs?: number;
+  packedBy?: string; // email of the user who marked this order Packed
+  packedAt?: number; // timestamp when Packed was marked
   lastMsg?: string;
   incoming?: OrderItem[] | null;
   partial?: boolean;
