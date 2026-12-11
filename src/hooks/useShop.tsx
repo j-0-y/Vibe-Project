@@ -118,6 +118,88 @@ function stableStringify(v: any): string {
   );
 }
 
+/**
+ * দুই device এর snapshot merge: order/product কখনো হারাবে না।
+ * - Union by id: এক side এ থাকা order/product অন্য side এ merge হবে
+ * - Same id conflict: newer side জিতবে
+ * - Stale snapshot detection: remote এ order অনেক কম / product কম থাকলে
+ *   সেটা পুরনো snapshot push — local (fuller) side জিতবে, তারপর cloud এ merged push হবে
+ */
+export function reconcileShopData(
+  remote: ShopData,
+  local: ShopData,
+  remoteTs: number,
+  localTs: number
+): ShopData {
+  if (!remoteTs) return local;
+  if (!localTs) return remote; // fresh device (seed data) — remote ই সত্য
+  const orderRegression = (local.orders?.length || 0) - (remote.orders?.length || 0);
+  const prodRegression = (local.products?.length || 0) - (remote.products?.length || 0);
+  const newestTs = (list?: Array<{ ts?: number }>) =>
+    Math.max(0, ...(list || []).map((o) => o.ts || 0));
+  const remoteStale =
+    (orderRegression >= 2 && newestTs(remote.orders) < newestTs(local.orders)) ||
+    (prodRegression >= 1 && orderRegression >= 1);
+  const hasUnique = (a?: Array<{ id?: string }>, b?: Array<{ id?: string }>) => {
+    const bIds = new Set((b || []).map((x) => x.id));
+    return (a || []).some((x) => x.id && !bIds.has(x.id));
+  };
+  const diverged =
+    (hasUnique(local.orders, remote.orders) && hasUnique(remote.orders, local.orders)) ||
+    (hasUnique(local.products, remote.products) && hasUnique(remote.products, local.products));
+  const localNewer = remoteStale ? true : localTs >= remoteTs;
+  // Normal case (stale না, diverged না): newer side wholesale — delete/edit ঠিকমতো propagate হবে
+  if (!remoteStale && !diverged) {
+    return localNewer ? local : remote;
+  }
+  const newer: any = localNewer ? local : remote;
+  const older: any = localNewer ? remote : local;
+  const mergeList = (
+    olderList: any[] | undefined,
+    newerList: any[] | undefined,
+    key: (x: any) => string | undefined
+  ) => {
+    const m = new Map<string, any>();
+    for (const it of olderList || []) {
+      const k = key(it);
+      if (k) m.set(k, it);
+    }
+    for (const it of newerList || []) {
+      const k = key(it);
+      if (k) m.set(k, it);
+    }
+    const out = [...m.values()];
+    for (const it of [...(olderList || []), ...(newerList || [])]) {
+      if (!key(it)) out.push(it);
+    }
+    return out;
+  };
+  const orders = mergeList(older.orders, newer.orders, (o) => o?.id).sort(
+    (a, b) => (b.ts || 0) - (a.ts || 0)
+  );
+  const products = mergeList(older.products, newer.products, (p) => p?.id);
+  const moves = mergeList(older.moves, newer.moves, (m) => m?.id).slice(0, 100);
+  const ads = mergeList(older.ads, newer.ads, (a) => a?.id);
+  const notifs = mergeList(older.notifs, newer.notifs, (n) => n?.id)
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    .slice(0, 60);
+  const salesDays = mergeList(older.salesDays, newer.salesDays, (s) => s?.id).sort(
+    (a, b) => (b.start || 0) - (a.start || 0)
+  );
+  const monthAds = mergeList(older.monthAds, newer.monthAds, (m) => m?.month);
+  return {
+    products,
+    orders,
+    moves,
+    ads,
+    notifs,
+    settings: newer.settings || {},
+    salesDay: newer.salesDay ?? null,
+    salesDays,
+    monthAds,
+  };
+}
+
 export function ShopProvider({ children }: { children: React.ReactNode }) {
   const { shopId: rawShopId } = useAuth();
   // shopId khali thakle (admin login path) default shop e sync hobe — na hole device ta local-only hoye jabe
@@ -183,16 +265,20 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       if (sb) {
         for (let attempt = 0; attempt < 2 && !synced; attempt++) {
           try {
-            // Timeout race: network hang korleo push kokhono infinite atkabena
-            const res: any = await raceTimeout(
-              sb.from("shops").upsert({
-                id: shopId,
-                data: payload,
-                updated_at: now,
-              }),
-              8000,
-              { error: { message: "sync timeout (8s)" } } as any
-            );
+            // Timeout race + real cancellation: abort hole request cancel hobe,
+            // pore land kore notun data overwrite korte parbena
+            const ctrl = new AbortController();
+            const abortTimer = setTimeout(() => ctrl.abort(), 8000);
+            const query: any = sb.from("shops").upsert({
+              id: shopId,
+              data: payload,
+              updated_at: now,
+            });
+            const q = typeof query.abortSignal === "function" ? query.abortSignal(ctrl.signal) : query;
+            const res: any = await raceTimeout(q, 9000, {
+              error: { message: "sync timeout (8s)" },
+            } as any);
+            clearTimeout(abortTimer);
             if (!res.error) {
               synced = true;
             } else {
@@ -302,6 +388,45 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     [pushNow]
   );
 
+  // Remote data reconcile করে apply: data কখনো হারাবে না, stale push ও merge হয়ে যাবে
+  const applyRemoteData = useCallback(
+    (remoteNorm: ShopData, remoteTs: number) => {
+      const localNorm = normalize(dbRef.current);
+      const merged = reconcileShopData(remoteNorm, localNorm, remoteTs, localUpdatedAt.current);
+      const mergedStr = stableStringify(merged);
+      const differsLocal = mergedStr !== stableStringify(localNorm);
+      const differsRemote = mergedStr !== stableStringify(remoteNorm);
+      if (differsLocal) {
+        const ts = Math.max(remoteTs, localUpdatedAt.current);
+        localUpdatedAt.current = ts;
+        hasLocalEdits.current = false;
+        setDb(merged);
+        persistLocal(merged, ts, false);
+        dbRef.current = merged;
+        setCloudMsg("⚡ ক্লাউড থেকে ইনস্ট্যান্ট আপডেট এলো");
+        setIsCloudSynced(true);
+        if (merged.settings?.steadfast?.key) {
+          try {
+            localStorage.setItem(
+              "steadfast_creds",
+              JSON.stringify(merged.settings.steadfast)
+            );
+          } catch {}
+        }
+        if (merged.settings?.bdCourierKey) {
+          try {
+            localStorage.setItem("bd_courier_api_key", merged.settings.bdCourierKey);
+          } catch {}
+        }
+      }
+      if (differsRemote) {
+        // Local/merged data cloud এ নেই (stale push overwrite করেছে) — merged তুলে দাও
+        void pushNow();
+      }
+    },
+    [pushNow]
+  );
+
   const pullNow = useCallback(async () => {
     if (!shopId) {
       setReady(true);
@@ -351,137 +476,25 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               res.data.updated_at || (res.data.data as any)?.updated_at || 0
             );
 
-            // Content-based adoption: clock skew (mobile vs PC time alada) holeo
-            // remote data local theke alada hole adopt hobe — sudhu timestamp er upor depend na.
-            const normalized = normalize(res.data.data);
-            const differs =
-              stableStringify(normalized) !== stableStringify(normalize(dbRef.current));
-            const dirtyLocalWins =
-              hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt;
-
-            if (!differs) {
-              if (remoteUpdatedAt > localUpdatedAt.current) {
-                localUpdatedAt.current = remoteUpdatedAt;
-              }
-              loadedFromRemote = true;
-            } else if (dirtyLocalWins) {
-              // এই device এর unsynced edit আছে যার timestamp remote এর >= — push করে জিতবে
-              void pushNow();
-              loadedFromRemote = true;
-            } else {
-              // Safety merge: এই device এ local-only order/product থাকলে (cloud এ কখনো push হয়নি)
-              // সেগুলো হারাবে না — remote এর সাথে merge করে adopt + push হবে
-              const localNorm = normalize(dbRef.current);
-              const remoteOrderIds = new Set((normalized.orders || []).map((o) => o.id));
-              const localOnlyOrders = (localNorm.orders || []).filter(
-                (o) => o.id && !remoteOrderIds.has(o.id)
-              );
-              const remoteProdIds = new Set((normalized.products || []).map((p) => p.id));
-              const localOnlyProducts = (localNorm.products || []).filter(
-                (p) => p.id && !remoteProdIds.has(p.id)
-              );
-              const hasLocalOnly = localOnlyOrders.length > 0 || localOnlyProducts.length > 0;
-              if (hasLocalOnly) {
-                normalized.orders = [...localOnlyOrders, ...(normalized.orders || [])];
-                normalized.products = [...localOnlyProducts, ...(normalized.products || [])];
-              }
-              localUpdatedAt.current = remoteUpdatedAt;
-              hasLocalEdits.current = false;
-              setDb(normalized);
-              persistLocal(normalized, remoteUpdatedAt, false);
-              dbRef.current = normalized;
-
-              // Auto-extract Steadfast & BD Courier credentials across devices
-              if (normalized.settings?.steadfast?.key) {
-                try {
-                  localStorage.setItem(
-                    "steadfast_creds",
-                    JSON.stringify(normalized.settings.steadfast)
-                  );
-                } catch {}
-              }
-              if (normalized.settings?.bdCourierKey) {
-                try {
-                  localStorage.setItem(
-                    "bd_courier_api_key",
-                    normalized.settings.bdCourierKey
-                  );
-                } catch {}
-              }
-
-              setCloudMsg("☁️ সুপাবেস থেকে ডাটা সিঙ্ক হয়েছে ✅");
-              setIsCloudSynced(true);
-              loadedFromRemote = true;
-              if (hasLocalOnly) {
-                // Merge করা local-only data cloud এ তুলে দাও যাতে সব device পায়
-                void pushNow();
-              }
-            }
+            // Reconcile merge: remote wholesale adopt না — union merge হবে,
+            // stale snapshot push করলেও local fuller data বাঁচবে
+            applyRemoteData(normalize(res.data.data), remoteUpdatedAt);
+            loadedFromRemote = true;
           }
         } catch (sbErr) {
           console.warn("Supabase pull error:", sbErr);
         }
       }
 
-      // Step 3: Central server sync fallback
-      if (!loadedFromRemote) {
-        try {
-          const serverRes = await fetchWithTimeout(
-            `/api/shop?id=${encodeURIComponent(shopId)}`,
-            8000
-          );
-          if (serverRes.ok) {
-            const resJson = await serverRes.json();
-            if (resJson?.success && resJson?.data) {
-              const remoteUpdatedAt = Number(resJson.updatedAt || resJson.data?.updated_at || 0);
-              const differs =
-                stableStringify(normalize(resJson.data)) !==
-                stableStringify(normalize(dbRef.current));
-              const shouldAdopt =
-                differs &&
-                !(hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt);
-
-              if (shouldAdopt) {
-                localUpdatedAt.current = remoteUpdatedAt;
-                hasLocalEdits.current = false;
-                const normalized = normalize(resJson.data);
-                setDb(normalized);
-                persistLocal(normalized, remoteUpdatedAt, false);
-                dbRef.current = normalized;
-
-                if (normalized.settings?.steadfast?.key) {
-                  try {
-                    localStorage.setItem(
-                      "steadfast_creds",
-                      JSON.stringify(normalized.settings.steadfast)
-                    );
-                  } catch {}
-                }
-                if (normalized.settings?.bdCourierKey) {
-                  try {
-                    localStorage.setItem(
-                      "bd_courier_api_key",
-                      normalized.settings.bdCourierKey
-                    );
-                  } catch {}
-                }
-
-                setCloudMsg("☁️ ক্লাউড ডাটা সিঙ্ক হয়েছে ✅");
-                setIsCloudSynced(true);
-              }
-            }
-          }
-        } catch (servErr) {
-          console.warn("Server shop pull error:", servErr);
-        }
-      }
+      // Step 3 REMOVED: server file (repo data/shop_*.json) purono snapshot hote pare —
+      // Supabase-ই একমাত্র source of truth. Server file adopt করলে stale data cloud overwrite করে।
     } catch (err) {
       console.warn("Pull error:", err);
     } finally {
       pullingRef.current = false;
       setReady(true);
     }
-  }, [shopId, pushNow]);
+  }, [shopId, pushNow, applyRemoteData]);
 
   const resetToDemoData = useCallback(() => {
     const fresh = getInitialSeedData();
@@ -532,23 +545,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
               );
               const newData = (payload.new as any)?.data;
               if (newData) {
-                // Content compare: nijer push er echo hole differs=false hobe, tai overwrite hobe na.
-                // Clock skew thakleo onno device er notun data adopt hobe.
-                const normalized = normalize(newData);
-                const differs =
-                  stableStringify(normalized) !== stableStringify(normalize(dbRef.current));
-                const dirtyLocalWins =
-                  hasLocalEdits.current && localUpdatedAt.current >= remoteUpdatedAt;
-                if (differs && !dirtyLocalWins) {
-                  localUpdatedAt.current = remoteUpdatedAt;
-                  hasLocalEdits.current = false;
-                  setDb(normalized);
-                  persistLocal(normalized, remoteUpdatedAt, false);
-                  dbRef.current = normalized;
-                  setCloudMsg("⚡ ক্লাউড থেকে ইনস্ট্যান্ট আপডেট এলো");
-                } else if (!differs && remoteUpdatedAt > localUpdatedAt.current) {
-                  localUpdatedAt.current = remoteUpdatedAt;
-                }
+                // Reconcile merge (pull er motoi): wholesale adopt না —
+                // stale snapshot realtime diye asleo local fuller data বাঁচবে
+                applyRemoteData(normalize(newData), remoteUpdatedAt);
               }
             }
           )
@@ -596,7 +595,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         } catch {}
       }
     };
-  }, [pullNow, shopId]);
+  }, [pullNow, shopId, applyRemoteData]);
 
   return (
     <Ctx.Provider
