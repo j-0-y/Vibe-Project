@@ -1351,9 +1351,13 @@ export default function OrdersTab() {
     const inSalesDay = (db.orders || []).filter(
       (o) => !salesDayStart || (o.ts || 0) >= salesDayStart
     );
-    const queue = inSalesDay.filter((o) => o.status === "Pending" || o.status === "Packed");
-    const remaining = queue.filter((o) => o.status === "Pending").length;
-    const packedNow = queue.filter((o) => o.status === "Packed").length;
+    // বাকি = এখনো pack record nai (Pending/Packed/Shipped — auto-Steadfast order Shipped thakleo pack baki thakte pare)
+    const remaining = inSalesDay.filter(
+      (o) => !o.packedBy && (o.status === "Pending" || o.status === "Packed" || o.status === "Shipped")
+    ).length;
+    const packedNow = inSalesDay.filter(
+      (o) => o.packedBy && o.status !== "Cancelled" && o.status !== "Returned"
+    ).length;
     const byPacker = new Map<string, number>();
     for (const o of inSalesDay) {
       // Shipped/Delivered হলেও যিনি pack করেছেন তার credit দিনের জন্য থাকবে
@@ -1458,10 +1462,14 @@ export default function OrdersTab() {
     await mutateAndSync((d) => {
       const target = d.orders.find((x) => x.id === o.id);
       if (target) {
-        target.status = "Packed";
+        // Pending hole Packed status hobe; Shipped hole status jeita ache oitai thakbe,
+        // sudhu packer record hobe (auto-Steadfast order gula create er sathe sathe Shipped hoye jay)
+        if (target.status === "Pending") {
+          target.status = "Packed";
+          target.statusTs = Date.now();
+        }
         target.packedBy = packer;
         target.packedAt = Date.now();
-        target.statusTs = Date.now();
       }
       d.moves.unshift({
         id: uid(),
@@ -1849,7 +1857,7 @@ export default function OrdersTab() {
               {/* Action Buttons Bar */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2 text-xs">
                 <div className="flex items-center gap-1 flex-wrap">
-                  {o.status === "Pending" && (
+                  {!o.packedBy && (o.status === "Pending" || o.status === "Shipped") && (
                     <Btn small color="green" onClick={() => void markPacked(o)}>
                       📦 Packed করলাম
                     </Btn>
