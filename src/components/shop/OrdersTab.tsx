@@ -34,6 +34,14 @@ import type { Order, OrderItem, OrderStatus, Product, SalesDay } from "@/lib/typ
 import { Btn, Card, Modal, Empty, inputCls, Field, Badge } from "@/components/ui";
 import ProductImg from "@/components/shared/ProductImg";
 
+/** Steadfast/network hang korleo order create atkabena — timeout hole null return hobe */
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  return Promise.race([
+    p,
+    new Promise<null>((res) => setTimeout(() => res(null), ms)),
+  ]);
+}
+
 const BN_STATUS: Record<string, string> = {
   Pending: "পেন্ডিং",
   Packed: "প্যাকড",
@@ -150,7 +158,7 @@ function OrderFormModal({
   editOrder?: Order | null;
   onClose: () => void;
 }) {
-  const { db, mutateAndSync, notify } = useShop();
+  const { db, mutate, mutateAndSync, notify } = useShop();
   const { userEmail: editorEmail } = useAuth();
   const isEditing = Boolean(editOrder);
 
@@ -417,7 +425,7 @@ function OrderFormModal({
       let steadfastSuccess = false;
       if (!updatedOrder.steadfastId && autoSendSteadfast) {
         try {
-          const parcelRes = await createParcel(updatedOrder);
+          const parcelRes = await withTimeout(createParcel(updatedOrder), 10000);
           if (parcelRes) {
             updatedOrder.steadfastId = parcelRes.cid;
             updatedOrder.trackingCode = parcelRes.tracking;
@@ -436,7 +444,8 @@ function OrderFormModal({
         }
       }
 
-      await mutateAndSync((d) => {
+      // Local-first save: sathe sathe UI update + background sync (network er jonno wait na)
+      mutate((d) => {
         const idx = d.orders.findIndex((x) => x.id === editOrder.id);
         if (idx >= 0) {
           reconcileStockOnOrderEdit(
@@ -493,7 +502,7 @@ function OrderFormModal({
     let steadfastSuccess = false;
     if (autoSendSteadfast) {
       try {
-        const parcelRes = await createParcel(newOrder);
+        const parcelRes = await withTimeout(createParcel(newOrder), 10000);
         if (parcelRes) {
           newOrder.steadfastId = parcelRes.cid;
           newOrder.trackingCode = parcelRes.tracking;
@@ -510,8 +519,8 @@ function OrderFormModal({
       }
     }
 
-    // Deduct stock inventory and save
-    await mutateAndSync((d) => {
+    // Deduct stock inventory and save (local-first: modal sathe sathe close hobe, sync background e)
+    mutate((d) => {
       deductInto(d, selectedItems);
       d.orders.unshift(newOrder);
       d.moves.unshift({
@@ -1503,7 +1512,7 @@ export default function OrdersTab() {
       alert(`এই অর্ডারটি ইতিমধ্যে স্টেডফাস্টে পাঠানো হয়েছে (CID: ${o.steadfastId})`);
       return;
     }
-    const res = await createParcel(o);
+    const res = await withTimeout(createParcel(o), 15000);
     if (!res) {
       alert("স্টেডফাস্টে পাঠানো যায়নি: " + (steadLastError() || "দয়া করে সেটিংস চেক করুন"));
       return;
