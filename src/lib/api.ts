@@ -9,21 +9,6 @@ export function steadLastError(): string {
   return lastError;
 }
 
-/** Network hang korleo caller kokhono infinite wait korbena */
-async function fetchWithTimeout(
-  url: string,
-  ms = 10000,
-  init?: RequestInit
-): Promise<Response> {
-  const c = new AbortController();
-  const t = setTimeout(() => c.abort(), ms);
-  try {
-    return await fetch(url, { ...init, signal: c.signal });
-  } finally {
-    clearTimeout(t);
-  }
-}
-
 export interface SteadfastCredentials {
   key?: string;
   secret?: string;
@@ -88,7 +73,7 @@ function extractSteadfastErrorMessage(errObj: any, fallbackStatus = 0): string {
   const cleanSub = endpoint.replace(/^\//, "");
 
   try {
-    const r = await fetchWithTimeout(`/api/steadfast/${cleanSub}`, 10000, {
+    const r = await fetch(`/api/steadfast/${cleanSub}`, {
       method,
       headers,
       body: method === "POST" ? JSON.stringify(body || {}) : undefined,
@@ -99,7 +84,7 @@ function extractSteadfastErrorMessage(errObj: any, fallbackStatus = 0): string {
       if (creds.key && creds.secret) {
         try {
           const directBase = (creds.base || "https://portal.packzy.com/api/v1").replace(/\/$/, "");
-          const directResp = await fetchWithTimeout(`${directBase}/${cleanSub}`, 10000, {
+          const directResp = await fetch(`${directBase}/${cleanSub}`, {
             method,
             headers: {
               "Content-Type": "application/json",
@@ -141,7 +126,7 @@ function extractSteadfastErrorMessage(errObj: any, fallbackStatus = 0): string {
     if (creds.key && creds.secret) {
       try {
         const directBase = (creds.base || "https://portal.packzy.com/api/v1").replace(/\/$/, "");
-        const directResp = await fetchWithTimeout(`${directBase}/${cleanSub}`, 10000, {
+        const directResp = await fetch(`${directBase}/${cleanSub}`, {
           method,
           headers: {
             "Content-Type": "application/json",
@@ -318,7 +303,7 @@ export async function fraudCheck(phone: string): Promise<FraudReport | null> {
     };
     if (key) headers["x-bdcourier-key"] = key;
 
-    const res = await fetchWithTimeout("/api/bdcourier/check", 10000, {
+    const res = await fetch("/api/bdcourier/check", {
       method: "POST",
       headers,
       body: JSON.stringify({ phone: digits, apiKey: key }),
