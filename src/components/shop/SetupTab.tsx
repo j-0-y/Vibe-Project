@@ -5,6 +5,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { steadApi } from "@/lib/api";
 import {
   resetSupabaseClient,
+  getSupabaseCredentials,
   SUPABASE_SQL_SCHEMA,
   PERMANENT_SUPABASE_URL,
   PERMANENT_SUPABASE_KEY,
@@ -13,7 +14,7 @@ import { createClient } from "@supabase/supabase-js";
 import { Btn, Card, inputCls, Field } from "@/components/ui";
 
 export default function SetupTab() {
-  const { db, mutateAndSync, pushNow, cloudMsg, resetToDemoData, notify } = useShop();
+  const { db, mutateAndSync, syncNow, cloudMsg, resetToDemoData, notify } = useShop();
   const { role, userEmail, shopId, logout, setView } = useAuth();
 
   // Shop Name & FX Rate
@@ -80,32 +81,34 @@ export default function SetupTab() {
     }
   }, [db.settings]);
 
-  // Load stored steadfast, supabase, and bd courier creds from server or localStorage
+  // শুরুর fallback মাত্র — cloud (db.settings) এর value কখনো overwrite হবে না।
+  // Vercel-এ /api/config লেখা যায় না, তাই আসল source হলো Supabase-এর db.settings।
   useEffect(() => {
     try {
       const l = JSON.parse(localStorage.getItem("steadfast_creds") || "{}");
-      if (l.key && !sfKey) setSfKey(l.key);
-      if (l.secret && !sfSecret) setSfSecret(l.secret);
+      if (l.key) setSfKey((prev) => prev || l.key);
+      if (l.secret) setSfSecret((prev) => prev || l.secret);
       const b = localStorage.getItem("bd_courier_api_key");
-      if (b && !bdKey) setBdKey(b);
+      if (b) setBdKey((prev) => prev || b);
     } catch {}
 
-    // Also pull directly from shared server config for instant cross-device sync
     fetch("/api/config")
       .then((r) => r.json())
       .then((cfg) => {
         if (!cfg) return;
-        if (cfg.supabase?.url) setSbUrl(cfg.supabase.url);
-        if (cfg.supabase?.anonKey) setSbAnonKey(cfg.supabase.anonKey);
-        if (cfg.steadfast?.key) setSfKey(cfg.steadfast.key);
-        if (cfg.steadfast?.secret) setSfSecret(cfg.steadfast.secret);
-        if (cfg.bdCourierKey) setBdKey(cfg.bdCourierKey);
-        if (cfg.shopName) setShopName(cfg.shopName);
+        // শুধু খালি ঘর পূরণ করবে — cloud থেকে আসা নতুন value মুছবে না
+        if (cfg.supabase?.url) setSbUrl((prev) => prev || cfg.supabase.url);
+        if (cfg.supabase?.anonKey) setSbAnonKey((prev) => prev || cfg.supabase.anonKey);
+        if (cfg.steadfast?.key) setSfKey((prev) => prev || cfg.steadfast.key);
+        if (cfg.steadfast?.secret) setSfSecret((prev) => prev || cfg.steadfast.secret);
+        if (cfg.bdCourierKey) setBdKey((prev) => prev || cfg.bdCourierKey);
+        if (cfg.shopName) setShopName((prev) => prev || cfg.shopName);
       })
       .catch(() => {});
   }, []);
 
   const saveSettings = async () => {
+    const credsBefore = getSupabaseCredentials();
     const cleanName = shopName.trim() || "আমার ব্যাগের দোকান";
     const steadfast = {
       key: sfKey.trim(),
@@ -125,7 +128,7 @@ export default function SetupTab() {
 
     setIsSaving(true);
 
-    // Save to central server for instant cross-device sync (Mobile & Laptop)
+    // মূল সিঙ্ক: পুরো settings shop data-র সাথে Supabase-এ যাবে (single source of truth)
     try {
       await fetch("/api/config", {
         method: "POST",
@@ -162,10 +165,14 @@ export default function SetupTab() {
       d.settings.shipMigrated140 = true;
     });
 
-    resetSupabaseClient();
+    // শুধু Supabase URL/Key নিজে বদলালে client নতুন করে বানাও।
+    // প্রতিবার reset করলে realtime channel ভেঙে যায় → অন্য device-এর update আসে না।
+    if (credsBefore.url !== supabase.url || credsBefore.key !== supabase.anonKey) {
+      resetSupabaseClient();
+    }
     setIsSaving(false);
     notify("সেটিংস সংরক্ষিত!", `দোকানের নাম "${cleanName}", ডেলিভারি চার্জ ও BD Courier API সংরক্ষিত হয়েছে।`);
-    alert("✅ সমস্ত সেটিংস সফলভাবে সংরক্ষিত হয়েছে!");
+    alert("✅ সমস্ত সেটিংস সংরক্ষিত ও ক্লাউডে সিঙ্ক হয়েছে!");
   };
 
   const testBdCourier = async () => {
@@ -323,11 +330,14 @@ export default function SetupTab() {
           <div className="text-right">
             <div className="text-xs font-bold text-stone-700">{cloudMsg}</div>
             <button
-              onClick={() => void pushNow()}
+              onClick={() => void syncNow()}
               className="mt-1 text-xs font-bold text-amber-800 hover:underline cursor-pointer"
             >
               🔄 এখনই সিঙ্ক করুন
             </button>
+            <div className="text-[10px] text-stone-400 mt-0.5">
+              ক্লাউড থেকে টেনে আনে + নিজের data পাঠায়
+            </div>
           </div>
         </div>
 
