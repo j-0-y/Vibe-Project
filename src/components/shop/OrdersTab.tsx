@@ -34,14 +34,6 @@ import type { Order, OrderItem, OrderStatus, Product, SalesDay } from "@/lib/typ
 import { Btn, Card, Modal, Empty, inputCls, Field, Badge } from "@/components/ui";
 import ProductImg from "@/components/shared/ProductImg";
 
-/** Steadfast/network hang korleo order create atkabena — timeout hole null return hobe */
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
-  return Promise.race([
-    p,
-    new Promise<null>((res) => setTimeout(() => res(null), ms)),
-  ]);
-}
-
 const BN_STATUS: Record<string, string> = {
   Pending: "পেন্ডিং",
   Packed: "প্যাকড",
@@ -158,8 +150,7 @@ function OrderFormModal({
   editOrder?: Order | null;
   onClose: () => void;
 }) {
-  const { db, mutate, mutateAndSync, notify } = useShop();
-  const { userEmail: editorEmail } = useAuth();
+  const { db, mutateAndSync, notify } = useShop();
   const isEditing = Boolean(editOrder);
 
   const [pasteText, setPasteText] = useState("");
@@ -412,10 +403,6 @@ function OrderFormModal({
         dcharge,
         status: orderStatus,
         statusTs: orderStatus !== editOrder.status ? Date.now() : editOrder.statusTs,
-        // Edit theke Packed korleo packer tracking save hobe (spread e purono packedBy thake)
-        ...(orderStatus === "Packed" && editOrder.status !== "Packed" && editorEmail
-          ? { packedBy: editorEmail, packedAt: Date.now() }
-          : {}),
         payment: payment.trim() || "ক্যাশ অন ডেলিভারি (COD)",
         note: note.trim(),
         steadfastId: cleanCid || undefined,
@@ -425,7 +412,7 @@ function OrderFormModal({
       let steadfastSuccess = false;
       if (!updatedOrder.steadfastId && autoSendSteadfast) {
         try {
-          const parcelRes = await withTimeout(createParcel(updatedOrder), 10000);
+          const parcelRes = await createParcel(updatedOrder);
           if (parcelRes) {
             updatedOrder.steadfastId = parcelRes.cid;
             updatedOrder.trackingCode = parcelRes.tracking;
@@ -444,8 +431,7 @@ function OrderFormModal({
         }
       }
 
-      // Local-first save: sathe sathe UI update + background sync (network er jonno wait na)
-      mutate((d) => {
+      await mutateAndSync((d) => {
         const idx = d.orders.findIndex((x) => x.id === editOrder.id);
         if (idx >= 0) {
           reconcileStockOnOrderEdit(
@@ -502,7 +488,7 @@ function OrderFormModal({
     let steadfastSuccess = false;
     if (autoSendSteadfast) {
       try {
-        const parcelRes = await withTimeout(createParcel(newOrder), 10000);
+        const parcelRes = await createParcel(newOrder);
         if (parcelRes) {
           newOrder.steadfastId = parcelRes.cid;
           newOrder.trackingCode = parcelRes.tracking;
@@ -519,8 +505,8 @@ function OrderFormModal({
       }
     }
 
-    // Deduct stock inventory and save (local-first: modal sathe sathe close hobe, sync background e)
-    mutate((d) => {
+    // Deduct stock inventory and save
+    await mutateAndSync((d) => {
       deductInto(d, selectedItems);
       d.orders.unshift(newOrder);
       d.moves.unshift({
@@ -1211,10 +1197,8 @@ function OrderFormModal({
 /* ---------------- Main Orders Tab ---------------- */
 export default function OrdersTab() {
   const { db, mutateAndSync, notify } = useShop();
-  const { role, userEmail } = useAuth();
+  const { role } = useAuth();
   const isOwner = role === "owner" || role === "admin";
-  const packerName = (email?: string) =>
-    email ? email.split("@")[0] || email : "অজানা";
 
   const [isCreating, setIsCreating] = useState(false);
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
@@ -1355,32 +1339,6 @@ export default function OrdersTab() {
     [db.orders]
   );
 
-  // Packing tracking: চলতি সেলস ডে-র অপারেশনাল অর্ডার (Pending/Packed) + packer-wise count
-  const packingSummary = useMemo(() => {
-    const inSalesDay = (db.orders || []).filter(
-      (o) => !salesDayStart || (o.ts || 0) >= salesDayStart
-    );
-    // বাকি = এখনো pack record nai (Pending/Packed/Shipped — auto-Steadfast order Shipped thakleo pack baki thakte pare)
-    const remaining = inSalesDay.filter(
-      (o) => !o.packedBy && (o.status === "Pending" || o.status === "Packed" || o.status === "Shipped")
-    ).length;
-    const packedNow = inSalesDay.filter(
-      (o) => o.packedBy && o.status !== "Cancelled" && o.status !== "Returned"
-    ).length;
-    const byPacker = new Map<string, number>();
-    for (const o of inSalesDay) {
-      // Shipped/Delivered হলেও যিনি pack করেছেন তার credit দিনের জন্য থাকবে
-      if (o.packedBy && o.status !== "Cancelled" && o.status !== "Returned") {
-        byPacker.set(o.packedBy, (byPacker.get(o.packedBy) || 0) + 1);
-      }
-    }
-    return {
-      remaining,
-      packedNow,
-      byPacker: Array.from(byPacker.entries()).sort((a, b) => b[1] - a[1]),
-    };
-  }, [db.orders, salesDayStart]);
-
   // Filter orders by tab, date & search
   const filteredOrders = useMemo(
     () =>
@@ -1456,54 +1414,7 @@ export default function OrdersTab() {
       if (target) {
         target.status = newStatus;
         target.statusTs = Date.now();
-        // Dropdown diye Packed korleo packer tracking save hobe
-        if (newStatus === "Packed" && o.status !== "Packed") {
-          target.packedBy = userEmail || role;
-          target.packedAt = Date.now();
-        }
       }
-    });
-  };
-
-  // 1-Tap Packed: je pack korbe tar naam + somoy soho track thakbe
-  const markPacked = async (o: Order) => {
-    const packer = userEmail || role;
-    await mutateAndSync((d) => {
-      const target = d.orders.find((x) => x.id === o.id);
-      if (target) {
-        // Pending hole Packed status hobe; Shipped hole status jeita ache oitai thakbe,
-        // sudhu packer record hobe (auto-Steadfast order gula create er sathe sathe Shipped hoye jay)
-        if (target.status === "Pending") {
-          target.status = "Packed";
-          target.statusTs = Date.now();
-        }
-        target.packedBy = packer;
-        target.packedAt = Date.now();
-      }
-      d.moves.unshift({
-        id: uid(),
-        date: todayBn(),
-        text: `📦 Packed: অর্ডার ${o.id} (${o.customer}) — ${packer}`,
-      });
-    });
-    notify("📦 Packed mark হয়েছে!", `${o.customer} (${o.id}) packed by ${packer}`);
-  };
-
-  const undoPacked = async (o: Order) => {
-    if (!confirm(`"${o.customer}" (${o.id}) এর Packed mark সরিয়ে Pending-এ ফেরত নেবেন?`)) return;
-    await mutateAndSync((d) => {
-      const target = d.orders.find((x) => x.id === o.id);
-      if (target) {
-        target.status = "Pending";
-        target.packedBy = undefined;
-        target.packedAt = undefined;
-        target.statusTs = Date.now();
-      }
-      d.moves.unshift({
-        id: uid(),
-        date: todayBn(),
-        text: `↩️ Packed Undo: অর্ডার ${o.id} (${o.customer}) আবার Pending`,
-      });
     });
   };
 
@@ -1512,7 +1423,7 @@ export default function OrdersTab() {
       alert(`এই অর্ডারটি ইতিমধ্যে স্টেডফাস্টে পাঠানো হয়েছে (CID: ${o.steadfastId})`);
       return;
     }
-    const res = await withTimeout(createParcel(o), 15000);
+    const res = await createParcel(o);
     if (!res) {
       alert("স্টেডফাস্টে পাঠানো যায়নি: " + (steadLastError() || "দয়া করে সেটিংস চেক করুন"));
       return;
@@ -1674,32 +1585,6 @@ export default function OrdersTab() {
         )}
       </div>
 
-      {/* Packing Tracking Summary (চলতি সেলস ডে) */}
-      {(packingSummary.remaining + packingSummary.packedNow > 0 || packingSummary.byPacker.length > 0) && (
-        <div className="bg-white p-3 rounded-2xl border border-stone-200 shadow-xs text-xs space-y-1.5">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-bold">
-            <span className="text-stone-900">📦 প্যাকিং রেকর্ড (আজকের সেলস ডে)</span>
-            <span className="text-emerald-700">✅ Packed: {packingSummary.packedNow}টি</span>
-            <span className={packingSummary.remaining > 0 ? "text-red-600" : "text-emerald-700"}>
-              {packingSummary.remaining > 0 ? `⏳ বাকি: ${packingSummary.remaining}টি` : "🎉 সব প্যাকড!"}
-            </span>
-          </div>
-          {packingSummary.byPacker.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {packingSummary.byPacker.map(([who, count]) => (
-                <span
-                  key={who}
-                  className="bg-blue-50 text-blue-900 border border-blue-200 px-2 py-0.5 rounded-full font-bold"
-                  title={who}
-                >
-                  📦 {packerName(who)}: {count}টি
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Orders List */}
       {filteredOrders.length === 0 ? (
         <Empty text="কোন অর্ডার খুঁজে পাওয়া যায়নি" />
@@ -1850,32 +1735,9 @@ export default function OrdersTab() {
                 </div>
               </div>
 
-              {/* Packed By Info */}
-              {o.packedBy && o.status !== "Pending" && (
-                <div
-                  className="mt-2 text-[11px] font-bold bg-blue-50 text-blue-900 border border-blue-200 px-2.5 py-1 rounded-lg"
-                  title={o.packedBy}
-                >
-                  📦 Packed by {packerName(o.packedBy)}
-                  {o.packedAt
-                    ? ` • ${new Date(o.packedAt).toLocaleString("bn-BD", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}`
-                    : ""}
-                </div>
-              )}
-
               {/* Action Buttons Bar */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2 text-xs">
-                <div className="flex items-center gap-1 flex-wrap">
-                  {!o.packedBy && (o.status === "Pending" || o.status === "Shipped") && (
-                    <Btn small color="green" onClick={() => void markPacked(o)}>
-                      📦 Packed করলাম
-                    </Btn>
-                  )}
-                  {o.status === "Packed" && (
-                    <Btn small color="gray" onClick={() => void undoPacked(o)}>
-                      ↩️ Undo
-                    </Btn>
-                  )}
+                <div className="flex items-center gap-1">
                   {!o.steadfastId && (
                     <Btn small color="green" onClick={() => dispatchToSteadfast(o)}>
                       🚚 স্টেডফাস্টে পাঠান
