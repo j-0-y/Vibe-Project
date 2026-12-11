@@ -128,27 +128,24 @@ export default function SetupTab() {
 
     setIsSaving(true);
 
-    // মূল সিঙ্ক: পুরো settings shop data-র সাথে Supabase-এ যাবে (single source of truth)
-    try {
-      await fetch("/api/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          shopName: cleanName,
-          fxRate: +fxRate || 130,
-          steadfast,
-          supabase,
-          bdCourierKey: bdKey.trim(),
-          ship: {
-            inside: { cost: +insideCost || 80, fee: +insideFee || 80 },
-            sub: { cost: +subCost || 100, fee: +subFee || 100 },
-            outside: { cost: +outsideCost || 115, fee: +outsideFee || 140 },
-          },
-        }),
-      });
-    } catch (cfgErr) {
-      console.warn("Server config sync warning:", cfgErr);
-    }
+    // Vercel-এ filesystem read-only, তাই /api/config write শুধু best-effort।
+    // এটা await করলে settings sync 불필요하게 দেরি হয় — তাই fire-and-forget।
+    void fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shopName: cleanName,
+        fxRate: +fxRate || 130,
+        steadfast,
+        supabase,
+        bdCourierKey: bdKey.trim(),
+        ship: {
+          inside: { cost: +insideCost || 80, fee: +insideFee || 80 },
+          sub: { cost: +subCost || 100, fee: +subFee || 100 },
+          outside: { cost: +outsideCost || 115, fee: +outsideFee || 140 },
+        },
+      }),
+    }).catch((cfgErr) => console.warn("Server config sync warning:", cfgErr));
 
     await mutateAndSync((d) => {
       d.settings = d.settings || {};
