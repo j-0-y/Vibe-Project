@@ -14,8 +14,13 @@ import type {
   ShopData,
   Order,
   Product,
+  Variant,
   Settings,
   SalesDay,
+  Move,
+  Notif,
+  AdExpense,
+  MonthAd,
 } from "@/lib/types";
 import { useAuth } from "./useAuth";
 import type { RealtimeChannel } from "@supabase/supabase-js";
@@ -165,17 +170,78 @@ export function shopClock(d?: ShopData): number {
   );
 }
 
+/** Order-এর শুধু বদলানো field — instant delta ছোট রাখার জন্য */
+export interface OrderPatch extends Partial<Order> {
+  id: string;
+}
+/** Product variant-এর শুধু বদলানো field (qty/img/...) */
+export interface VariantPatch extends Partial<Variant> {
+  id: string;
+}
+/** Product-এর top-level field patch + variant-level patch */
+export interface ProductPatch extends Partial<Omit<Product, "variants">> {
+  id: string;
+  variants?: VariantPatch[];
+  removeVariants?: string[];
+}
+
 /** অন্য device-এ instant পাঠানোর ছোট delta (পুরো 2.3MB blob নয়) */
 export interface SyncDelta {
+  /** delta format version — পুরনো client-এর message নতুন code ignore করবে */
+  v?: number;
+  /** পাঠানো device-এর id — sync_head মিলিয়ে দেখার জন্য */
+  from?: string;
   ts: number;
-  orders?: Order[];
-  products?: Product[];
+  orders?: OrderPatch[];
+  products?: ProductPatch[];
+  /** যেসব order পুরো object (নতুন create) — বাকিগুলো patch */
+  newOrders?: string[];
+  /** যেসব product পুরো object (নতুন create) */
+  newProducts?: string[];
+  moves?: Move[];
+  notifs?: Notif[];
+  ads?: AdExpense[];
+  monthAds?: MonthAd[];
   itemTs?: Record<string, number>;
   deleted?: Record<string, number>;
   settings?: Settings;
   salesDay?: { start: number } | null;
   salesDays?: SalesDay[];
   salesTs?: number;
+}
+
+/**
+ * push শেষে পাঠানো ছোট "head" signal। এতে push-করা device-এর দেখা
+ * delta frontier থাকে — receiver-এর কাছে ওই সব delta থাকলে full pull লাগে না।
+ */
+export interface SyncHead {
+  v?: number;
+  from: string;
+  /** cloud row-এর updated_at (push timestamp) */
+  ts: number;
+  /** এই push-এ যাওয়া নিজের শেষ delta-র ts; 0 হলে receiver pull করবে */
+  deltaTs: number;
+  /** sender কোন কোন device-এর কোন delta পর্যন্ত apply করেছে */
+  seen?: Record<string, number>;
+}
+
+/**
+ * head দেখে full pull দরকার কি না। receiver-এর frontier, sender-এর seen-কে
+ * cover করলে pull লাগে না (delta-ই যথেষ্ট); কোনো device পিছিয়ে থাকলে pull।
+ */
+export function headNeedsFullPull(
+  ownFrontier: Record<string, number>,
+  head: SyncHead | null | undefined
+): boolean {
+  if (!head || !Number(head.ts)) return false;
+  if (!Number(head.deltaTs)) return true; // delta ছাড়া push — safe pull
+  const seen = head.seen || {};
+  for (const [dev, raw] of Object.entries(seen)) {
+    const ts = Number(raw) || 0;
+    if (ts <= 0) continue;
+    if ((Number(ownFrontier[dev]) || 0) < ts) return true;
+  }
+  return false;
 }
 
 function mergeTsMaps(
@@ -358,8 +424,8 @@ export function mergeRemoteData(
     {},
     {},
     {},
-    0,
-    0
+    localTs,
+    remoteTs
   ).slice(0, 100);
   const notifs = mergeCollection(
     local.notifs,
@@ -367,12 +433,20 @@ export function mergeRemoteData(
     {},
     {},
     {},
-    0,
-    0,
+    localTs,
+    remoteTs,
     (a, b) => (b.ts || 0) - (a.ts || 0)
   ).slice(0, 60);
-  const ads = mergeCollection(local.ads, remote.ads, {}, {}, {}, 0, 0);
-  const monthAds = mergeCollection(local.monthAds, remote.monthAds, {}, {}, {}, 0, 0);
+  const ads = mergeCollection(local.ads, remote.ads, {}, {}, {}, localTs, remoteTs);
+  const monthAds = mergeCollection(
+    local.monthAds,
+    remote.monthAds,
+    {},
+    {},
+    {},
+    localTs,
+    remoteTs
+  );
 
   const salesTs = maxNum(Number(local.salesTs || 0), Number(remote.salesTs || 0));
   const localSalesNewer = Number(local.salesTs || 0) >= Number(remote.salesTs || 0);
@@ -443,44 +517,159 @@ export function stampShopChanges(prev: ShopData, next: ShopData, ts: number): vo
   next.syncV = 2;
 }
 
-/** এই mutate-এ কী বদলালো তার ছোট delta — instant broadcast-এর জন্য */
+/** শুধু বদলানো field-গুলোর diff — বড় image/base64 বাদ দিয়ে delta ছোট রাখে */
+function shallowFieldDiff<T extends object>(
+  prev: T | undefined,
+  next: T,
+  skip: string[] = []
+): Partial<T> {
+  if (!prev) return { ...next };
+  const out: Partial<T> = {};
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+  for (const k of keys) {
+    if (k === "id" || skip.includes(k)) continue;
+    if (stableStringify((prev as any)[k]) !== stableStringify((next as any)[k])) {
+      (out as any)[k] = (next as any)[k];
+    }
+  }
+  return out;
+}
+
+/** moves/notifs/ads/monthAds — নতুন বা badলানো item (এগুলো ছোট, full object ঠিক আছে) */
+function collectChangedItems<T extends { id?: string }>(
+  prevList: T[] | undefined,
+  nextList: T[] | undefined
+): T[] {
+  const prevMap = new Map<string, T>();
+  for (const it of prevList || []) if (it?.id) prevMap.set(String(it.id), it);
+  const out: T[] = [];
+  for (const it of nextList || []) {
+    if (!it?.id) continue;
+    const old = prevMap.get(String(it.id));
+    if (!old || stableStringify(old) !== stableStringify(it)) out.push(it);
+  }
+  return out;
+}
+
+/**
+ * এই mutate-এ কী বদলালো তার ছোট delta।
+ * Order/Product-এ শুধু changed field যায় — যেমন status বদলালে 60KB image না,
+ * শুধু {id, status} (~100 bytes)। Stock বদলালে শুধু {variants:[{id, qty}]}।
+ * Image বদলালে তবেই image যায়।
+ */
 export function buildSyncDelta(
   prev: ShopData,
   next: ShopData,
   ts: number
 ): SyncDelta | null {
-  const delta: SyncDelta = { ts, itemTs: {}, deleted: {} };
+  const delta: SyncDelta = { v: 3, ts, itemTs: {}, deleted: {} };
   let any = false;
 
-  const diffList = <T extends { id?: string }>(prevList?: T[], nextList?: T[]) => {
-    const prevMap = new Map<string, T>();
-    for (const it of prevList || []) if (it?.id) prevMap.set(String(it.id), it);
-    const nextMap = new Map<string, T>();
-    for (const it of nextList || []) if (it?.id) nextMap.set(String(it.id), it);
+  // ---- Orders ----
+  const prevOrders = new Map<string, Order>();
+  for (const o of prev.orders || []) if (o?.id) prevOrders.set(String(o.id), o);
+  const nextOrders = new Map<string, Order>();
+  for (const o of next.orders || []) if (o?.id) nextOrders.set(String(o.id), o);
 
-    const changed: T[] = [];
-    for (const id of prevMap.keys()) {
-      if (!nextMap.has(id)) {
-        delta.deleted![id] = ts;
-        any = true;
+  for (const id of prevOrders.keys()) {
+    if (!nextOrders.has(id)) {
+      delta.deleted![id] = ts;
+      delete delta.itemTs![id];
+      any = true;
+    }
+  }
+  for (const [id, o] of nextOrders) {
+    const old = prevOrders.get(id);
+    if (!old) {
+      (delta.orders ||= []).push(o as OrderPatch);
+      (delta.newOrders ||= []).push(id);
+    } else {
+      const patch = shallowFieldDiff(old, o);
+      if (Object.keys(patch).length === 0) continue;
+      (delta.orders ||= []).push({ id, ...patch } as OrderPatch);
+    }
+    delta.itemTs![id] = ts;
+    any = true;
+  }
+
+  // ---- Products (top-level + per-variant patch) ----
+  const prevProducts = new Map<string, Product>();
+  for (const p of prev.products || []) if (p?.id) prevProducts.set(String(p.id), p);
+  const nextProducts = new Map<string, Product>();
+  for (const p of next.products || []) if (p?.id) nextProducts.set(String(p.id), p);
+
+  for (const id of prevProducts.keys()) {
+    if (!nextProducts.has(id)) {
+      delta.deleted![id] = ts;
+      delete delta.itemTs![id];
+      any = true;
+    }
+  }
+  for (const [id, p] of nextProducts) {
+    const old = prevProducts.get(id);
+    if (!old) {
+      (delta.products ||= []).push(p as unknown as ProductPatch);
+      (delta.newProducts ||= []).push(id);
+      delta.itemTs![id] = ts;
+      any = true;
+      continue;
+    }
+
+    const nextVarList = p.variants || [];
+    const prevVarList = old.variants || [];
+    const { variants: _nv, ...nextRest } = p;
+    const { variants: _ov, ...prevRest } = old;
+    const patch: ProductPatch = {
+      id,
+      ...(shallowFieldDiff(prevRest, nextRest) as Partial<Omit<Product, "variants">>),
+    };
+
+    const prevVars = new Map<string, Variant>();
+    for (const v of prevVarList) if (v?.id) prevVars.set(String(v.id), v);
+    const nextVars = new Map<string, Variant>();
+    for (const v of nextVarList) if (v?.id) nextVars.set(String(v.id), v);
+
+    const variantPatches: VariantPatch[] = [];
+    for (const [vid, v] of nextVars) {
+      const oldV = prevVars.get(vid);
+      const vp = oldV ? shallowFieldDiff(oldV, v) : { ...v };
+      if (Object.keys(vp).length > 0) {
+        variantPatches.push({ id: vid, ...vp } as VariantPatch);
       }
     }
-    for (const [id, it] of nextMap) {
-      const old = prevMap.get(id);
-      if (!old || stableStringify(old) !== stableStringify(it)) {
-        changed.push(it);
-        delta.itemTs![id] = ts;
-        any = true;
-      }
-    }
-    return changed;
-  };
+    const removedVariants = [...prevVars.keys()].filter((vid) => !nextVars.has(vid));
+    if (variantPatches.length) patch.variants = variantPatches;
+    if (removedVariants.length) patch.removeVariants = removedVariants;
 
-  const orders = diffList(prev.orders, next.orders);
-  if (orders.length) delta.orders = orders;
-  const products = diffList(prev.products, next.products);
-  if (products.length) delta.products = products;
+    if (Object.keys(patch).length <= 1) continue; // শুধু id ছাড়া কিছু বদলায়নি
+    (delta.products ||= []).push(patch);
+    delta.itemTs![id] = ts;
+    any = true;
+  }
 
+  // ---- ছোট list-গুলো (activity log, ad expense, monthly ad) ----
+  const moves = collectChangedItems(prev.moves, next.moves);
+  if (moves.length) {
+    delta.moves = moves;
+    any = true;
+  }
+  const notifs = collectChangedItems(prev.notifs, next.notifs);
+  if (notifs.length) {
+    delta.notifs = notifs;
+    any = true;
+  }
+  const ads = collectChangedItems(prev.ads, next.ads);
+  if (ads.length) {
+    delta.ads = ads;
+    any = true;
+  }
+  const monthAds = collectChangedItems(prev.monthAds, next.monthAds);
+  if (monthAds.length) {
+    delta.monthAds = monthAds;
+    any = true;
+  }
+
+  // ---- Settings & sales day ----
   if (stableStringify(prev.settings || {}) !== stableStringify(next.settings || {})) {
     delta.settings = next.settings;
     any = true;
@@ -497,6 +686,36 @@ export function buildSyncDelta(
   return any ? delta : null;
 }
 
+/** Variant patch গুলো local variant-এর উপর merge করো (image না পাঠালে পুরনোটা থাকে) */
+export function mergeVariantPatches(
+  localVariants: Variant[] | undefined,
+  patches: VariantPatch[] | undefined,
+  remove: string[] | undefined
+): Variant[] {
+  const list = (localVariants || []).map((v) => {
+    const p = (patches || []).find((x) => x.id === v.id);
+    return p ? ({ ...v, ...p } as Variant) : v;
+  });
+  for (const p of patches || []) {
+    if (!list.some((v) => v.id === p.id)) list.push({ ...p } as Variant);
+  }
+  return remove && remove.length
+    ? list.filter((v) => !remove.includes(v.id))
+    : list;
+}
+
+/** partial patch-এর base item local-এ না থাকলে full pull দরকার */
+export function deltaNeedsFullPull(local: ShopData, delta: SyncDelta): boolean {
+  const newOrders = new Set(delta.newOrders || []);
+  const newProducts = new Set(delta.newProducts || []);
+  const orderIds = new Set((local.orders || []).map((o) => o.id));
+  const productIds = new Set((local.products || []).map((p) => p.id));
+  return (
+    (delta.orders || []).some((p) => !orderIds.has(p.id) && !newOrders.has(p.id)) ||
+    (delta.products || []).some((p) => !productIds.has(p.id) && !newProducts.has(p.id))
+  );
+}
+
 /** Realtime broadcast দিয়ে আসা delta local data-তে apply করো (instant) */
 export function applySyncDelta(
   local: ShopData,
@@ -504,10 +723,54 @@ export function applySyncDelta(
   localTs: number
 ): ShopData {
   const ts = Number(delta.ts || 0);
+  if (!localTs) return local; // fresh device — initial pull শেষ হোক
+
+  // Order patch → local order-এর উপর merge (image/items না পাঠালে অক্ষত থাকে)
+  const localOrders = new Map<string, Order>();
+  for (const o of local.orders || []) if (o?.id) localOrders.set(String(o.id), o);
+  const newOrders = new Set(delta.newOrders || []);
+  const orders: Order[] = [];
+  for (const p of delta.orders || []) {
+    const old = localOrders.get(p.id);
+    if (old) {
+      orders.push({ ...old, ...p } as Order);
+    } else if (newOrders.has(p.id)) {
+      orders.push({ ...(p as Order), items: (p as Order).items || [] } as Order);
+    }
+    // base নেই + নতুনও না → skip; caller full pull নেবে
+  }
+
+  // Product patch → top-level field + variant merge
+  const localProducts = new Map<string, Product>();
+  for (const p of local.products || []) if (p?.id) localProducts.set(String(p.id), p);
+  const newProducts = new Set(delta.newProducts || []);
+  const products: Product[] = [];
+  for (const p of delta.products || []) {
+    const old = localProducts.get(p.id);
+    if (old) {
+      const { variants, removeVariants, ...fields } = p;
+      products.push({
+        ...old,
+        ...(fields as Partial<Product>),
+        variants: mergeVariantPatches(old.variants, variants, removeVariants),
+      });
+    } else if (newProducts.has(p.id)) {
+      const { removeVariants: _rv, ...full } = p;
+      products.push({
+        ...(full as Product),
+        variants: ((full as Product).variants as Variant[]) || [],
+      });
+    }
+  }
+
   const incoming: ShopData = {
     ...local,
-    orders: delta.orders || [],
-    products: delta.products || [],
+    orders,
+    products,
+    moves: delta.moves || [],
+    notifs: delta.notifs || [],
+    ads: delta.ads || [],
+    monthAds: delta.monthAds || [],
     itemTs: delta.itemTs || {},
     deleted: delta.deleted || {},
     settings: delta.settings || local.settings,
@@ -548,8 +811,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const broadcastChannelRef = useRef<RealtimeChannel | null>(null);
   // pushNow থেকে pullNow ডাকার জন্য (circular dependency এড়াতে)
   const pullNowRef = useRef<(() => Promise<boolean>) | null>(null);
-  // subscription join হওয়ার আগে পাঠানো delta জমা রাখি
-  const pendingDeltaRef = useRef<SyncDelta | null>(null);
+  // subscription join হওয়ার আগে পাঠানো delta জমা রাখি (কয়েকটা হলে সবগুলোই)
+  const pendingDeltasRef = useRef<SyncDelta[]>([]);
+  // এই tab-এর নিজস্ব id — delta/head মিলিয়ে দেখার জন্য
+  const clientIdRef = useRef(uid());
+  // কোন device-এর কোন delta পর্যন্ত apply হয়েছে
+  const appliedFromTsRef = useRef<Map<string, number>>(new Map());
+  // সর্বশেষ যে delta সত্যিই broadcast হয়েছে
+  const lastSentDeltaTsRef = useRef(0);
+  // সর্বশেষ যে delta sync_head-এ ঘোষণা হয়েছে — নতুন delta আছে কি না বোঝার জন্য
+  const announcedDeltaTsRef = useRef(0);
+  // একসাথে একাধিক updated_at check যেন না জমে / বারবার না হয়
+  const checkingHeadRef = useRef(false);
+  const lastHeadCheckRef = useRef(0);
+  const checkRemoteRef = useRef<(() => Promise<void>) | null>(null);
+  const hasSubscribedRef = useRef(false);
+  // খুব বড় delta broadcast হয়নি — push শেষে অন্য device-দের full pull করতে বলব
+  const pendingPullNotifyRef = useRef(false);
   // /api/config শুধু একবার আনলোডে — প্রতিটা pull-এ নয় (sync দ্রুত রাখতে)
   const configPulledRef = useRef(false);
   // প্রতিটা local change-এর sequence — push চলার সময় নতুন change এলে dirty মোছা যাবে না
@@ -580,23 +858,55 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  /** delta-র UTF-8 আকার — Supabase broadcast limit bytes-এ */
+  const deltaBytes = (delta: SyncDelta): number => {
+    try {
+      return new TextEncoder().encode(JSON.stringify(delta)).length;
+    } catch {
+      return JSON.stringify(delta).length;
+    }
+  };
+
+  /** এই device-এর দেখা delta frontier (নিজেরটা included) */
+  const buildFrontier = useCallback((): Record<string, number> => {
+    // পুরনো session-এর entry জমে frontier বিরাট না হয় — সর্বশেষ ১২টা device
+    const entries = [...appliedFromTsRef.current.entries()]
+      .filter(([dev, ts]) => dev && (Number(ts) || 0) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 12);
+    const frontier: Record<string, number> = {};
+    for (const [dev, ts] of entries) frontier[dev] = Number(ts) || 0;
+    const own = Number(lastSentDeltaTsRef.current) || 0;
+    if (own > 0) frontier[clientIdRef.current] = own;
+    return frontier;
+  }, []);
+
   /** অন্য device-এ সাথে সাথে দেখানোর জন্য ছোট delta broadcast (full blob নয়) */
   const broadcastDelta = useCallback((delta: SyncDelta) => {
+    // একক broadcast message-এর limit ~1MB; image-সহ খুব বড় bulk হলে
+    // এই device push শেষে অন্য device-দের full pull করার signal দেবে
+    if (deltaBytes(delta) > 900_000) {
+      pendingPullNotifyRef.current = true;
+      return;
+    }
+
+    const payload: SyncDelta = { ...delta, from: clientIdRef.current };
     const ch = broadcastChannelRef.current;
     if (!ch || (ch as any).state !== "joined") {
-      // channel এখনো join হয়নি — join হলে সর্বশেষ delta পাঠাব
-      pendingDeltaRef.current = delta;
+      // channel এখনো join হয়নি — join হলে queue flush হবে
+      pendingDeltasRef.current.push(payload);
+      if (pendingDeltasRef.current.length > 10) pendingDeltasRef.current.shift();
       return;
     }
     try {
-      // একক broadcast message-এর limit ~1MB; বড় bulk delta হলে poll/push-ই যথেষ্ট
-      if (JSON.stringify(delta).length > 200_000) {
-        pendingDeltaRef.current = null;
-        return;
-      }
-      void ch.send({ type: "broadcast", event: "sync_delta", payload: delta });
+      void ch.send({ type: "broadcast", event: "sync_delta", payload });
+      lastSentDeltaTsRef.current = Math.max(
+        lastSentDeltaTsRef.current,
+        Number(delta.ts) || 0
+      );
     } catch (err) {
-      pendingDeltaRef.current = delta;
+      pendingDeltasRef.current.push(payload);
+      if (pendingDeltasRef.current.length > 10) pendingDeltasRef.current.shift();
       console.warn("Delta broadcast failed:", err);
     }
   }, []);
@@ -639,7 +949,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             .maybeSingle();
           const remoteTs = Number(head?.data?.updated_at || 0);
           // আমাদের অজানা নতুন data cloud-এ আছে — আগে merge করি, নাহলে এই device-এর
-          // পুরনো snapshot cloud-এ গিয়ে অন্য device-এর নতুন order/delete মুছে দেবে
+          // পুরনো snapshot cloud-এ গিয়ে অন্য device-এর নতুন order/delete মুছে দেবে।
+          // (নতুন delta/head এসে থাকলে lastRemoteTs আগেই আপডেট হয়ে গেছে — pull লাগবে না)
           if (remoteTs > lastRemoteTsRef.current) {
             await pullNowRef.current?.();
           }
@@ -654,6 +965,11 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const d = dbRef.current;
       persistLocal(d, now, true);
       const seqAtPush = editSeqRef.current;
+      // এই push-এর data-র সাথে যে delta-গুলো ইতিমধ্যে broadcast হয়েছে
+      const deltaTsForPush =
+        lastSentDeltaTsRef.current > announcedDeltaTsRef.current
+          ? lastSentDeltaTsRef.current
+          : 0;
 
       const payload = {
         products: d.products,
@@ -669,6 +985,9 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         deleted: d.deleted || {},
         salesTs: d.salesTs || 0,
         syncV: 2,
+        // কোন কোন device-এর কোন delta এই row-তে ধরা আছে — pull করা device
+        // এটা দিয়ে নিজের frontier সেট করতে পারে, তাই বারবার pull লাগে না
+        syncSeen: buildFrontier(),
         updated_at: now,
       };
 
@@ -719,6 +1038,46 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
 
       if (synced) {
         lastRemoteTsRef.current = Math.max(lastRemoteTsRef.current, now);
+        const ch = broadcastChannelRef.current;
+        const joined = !!ch && (ch as any).state === "joined";
+        if (joined) {
+          if (pendingPullNotifyRef.current) {
+            // বড় delta broadcast করা যায়নি → অন্য device-রা এখন full pull করুক
+            pendingPullNotifyRef.current = false;
+            try {
+              void ch!.send({
+                type: "broadcast",
+                event: "sync_pull",
+                payload: { ts: now },
+              });
+            } catch {}
+          } else if (deltaTsForPush > 0) {
+            // ছোট head signal — receiver-এর কাছে delta থাকলে full pull লাগবে না
+            const head: SyncHead = {
+              v: 3,
+              from: clientIdRef.current,
+              ts: now,
+              deltaTs: deltaTsForPush,
+              seen: buildFrontier(),
+            };
+            try {
+              void ch!.send({ type: "broadcast", event: "sync_head", payload: head });
+              announcedDeltaTsRef.current = Math.max(
+                announcedDeltaTsRef.current,
+                deltaTsForPush
+              );
+            } catch {}
+          } else {
+            // delta broadcast হয়নি (offline/queue) — অন্য device full pull করুক
+            try {
+              void ch!.send({
+                type: "broadcast",
+                event: "sync_pull",
+                payload: { ts: now },
+              });
+            } catch {}
+          }
+        }
         if (editSeqRef.current === seqAtPush) {
           hasLocalEdits.current = false;
         } else {
@@ -797,7 +1156,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const localNorm = normalize(dbRef.current);
       const baseWasUntrusted = untrustedBaseRef.current;
       if (remoteTs > 0) {
-        lastRemoteTsRef.current = Math.max(lastRemoteTsRef.current, remoteTs);
+        // cloud row-ই source of truth — local clock ভুল/ভবিষ্যতে থাকলেও এটাই সঠিক
+        lastRemoteTsRef.current = remoteTs;
         untrustedBaseRef.current = false; // প্রথম সফল cloud contact — এরপর normal merge
         try {
           localStorage.setItem(UNTRUSTED_BASE_KEY, "0");
@@ -811,9 +1171,8 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         shopClock(localNorm)
       );
       if (stableStringify(remoteNorm) === stableStringify(localNorm)) {
-        if (remoteTs > localUpdatedAt.current) {
-          localUpdatedAt.current = remoteTs;
-        }
+        // content একই → local timestamp cloud-এর সাথে মিলিয়ে নাও (future clock আটকে না)
+        if (remoteTs > 0) localUpdatedAt.current = remoteTs;
         return;
       }
 
@@ -834,7 +1193,12 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
       const differsLocal = stableStringify(merged) !== stableStringify(localNorm);
       const differsRemote = stableStringify(merged) !== stableStringify(remoteNorm);
       if (differsLocal) {
-        const ts = Math.max(remoteTs, localUpdatedAt.current);
+        // local-এ এমন data আছে যা cloud-এ নেই (differsRemote) হলে local ts এগিয়ে রাখো;
+        // নাহলে cloud-এর timestamp-ই ব্যবহার করো — ভুল future clock আর আটকাবে না
+        const ts =
+          differsRemote || remoteTs <= 0
+            ? Math.max(remoteTs, localUpdatedAt.current)
+            : remoteTs;
         localUpdatedAt.current = ts;
         // merged-এ এমন data থাকলে যা cloud-এ নেই → dirty রেখে push করতে হবে
         hasLocalEdits.current = differsRemote;
@@ -873,14 +1237,29 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
   const applyRemoteDelta = useCallback((delta: SyncDelta) => {
     const ts = Number(delta?.ts || 0);
     if (!ts) return;
+    // পুরনো version-এর delta format ভিন্ন — poll/push fallback-ই নিরাপদ
+    if (delta.v !== 3) return;
+    // নিজের echo (self:false হলেও safety) — ignore
+    if (delta.from && delta.from === clientIdRef.current) return;
     // একেবারে fresh device — initial pull শেষ হওয়ার আগে delta merge করলে
     // খালি local data-র উপর apply হয়ে দিন। initial pull-ই সব আনবে।
     if (localUpdatedAt.current === 0) return;
 
     const localNorm = normalize(dbRef.current);
+    // patch-এর base item local-এ নেই (যেমন অনেকদিন offline ছিল) → full pull নিরাপদ
+    if (deltaNeedsFullPull(localNorm, delta)) {
+      void pullNowRef.current?.();
+      return;
+    }
     const merged = applySyncDelta(localNorm, delta, localUpdatedAt.current);
     clockRef.current = Math.max(clockRef.current, ts);
+    if (delta.from) {
+      const prevTs = appliedFromTsRef.current.get(delta.from) || 0;
+      if (ts > prevTs) appliedFromTsRef.current.set(delta.from, ts);
+    }
     if (stableStringify(merged) !== stableStringify(localNorm)) {
+      // push চলার সময় remote delta এলে শেষে আরেকবার push হবে — cloud-এও merge টা থাকবে
+      editSeqRef.current += 1;
       localUpdatedAt.current = Math.max(localUpdatedAt.current, ts);
       dbRef.current = merged;
       persistLocal(merged, localUpdatedAt.current, false);
@@ -948,9 +1327,23 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
             const remoteUpdatedAt = Number(
               res.data.updated_at || (res.data.data as any)?.updated_at || 0
             );
+            const rawRemote = res.data.data as any;
 
-            applyRemoteData(normalize(res.data.data), remoteUpdatedAt);
+            applyRemoteData(normalize(rawRemote), remoteUpdatedAt);
             loadedFromRemote = true;
+
+            // pull করা row-তে যত device-এর delta ধরা আছে, সব "দেখা" হিসেবে গণ্য।
+            // এতে পরের sync_head-গুলোতে অকারণে full pull হবে না।
+            const seen = rawRemote?.syncSeen;
+            if (seen && typeof seen === "object") {
+              for (const [dev, rawTs] of Object.entries(seen)) {
+                if (!dev || dev === clientIdRef.current) continue;
+                const n = Number(rawTs) || 0;
+                if (n > (appliedFromTsRef.current.get(dev) || 0)) {
+                  appliedFromTsRef.current.set(dev, n);
+                }
+              }
+            }
           }
         } catch (sbErr) {
           console.warn("Supabase pull error:", sbErr);
@@ -1109,46 +1502,98 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
           .channel(`shop_${shopId}`, {
             config: { broadcast: { self: false } },
           })
-          .on(
-            "postgres_changes",
-            { event: "*", schema: "public", table: "shops" },
-            (payload) => {
-              const newShopId = (payload.new as any)?.id;
-              if (newShopId && newShopId !== shopId) return;
-
-              const remoteUpdatedAt = Number(
-                (payload.new as any)?.updated_at || (payload.new as any)?.data?.updated_at || 0
-              );
-              const newData = (payload.new as any)?.data;
-              if (newData) {
-                // Pull এর মতোই merge logic — clock gate নেই, wholesale adopt না
-                applyRemoteData(normalize(newData), remoteUpdatedAt);
-              }
-            }
-          )
           .on("broadcast", { event: "sync_delta" }, (msg: any) => {
             // অন্য device থেকে ছোট delta — সাথে সাথে apply (২.৩MB pull নয়)
             applyRemoteDelta(msg?.payload as SyncDelta);
           })
+          .on("broadcast", { event: "sync_head" }, (msg: any) => {
+            // push শেষের ছোট signal — আমাদের কাছে delta থাকলে pull লাগবে না
+            const head = msg?.payload as SyncHead;
+            if (!head || Number(head.v) !== 3) return;
+            if (!head.from || head.from === clientIdRef.current) return;
+            const own: Record<string, number> = {};
+            appliedFromTsRef.current.forEach((ts, dev) => {
+              if (dev) own[dev] = ts;
+            });
+            // নিজের device-এর পুরনো delta (reload-এর আগের) head-এ থাকতে পারে —
+            // সেগুলো আমরা সবসময় applied ধরি, নাহলে প্রতিবার অকারণে full pull হবে
+            const seen: Record<string, number> = {};
+            for (const [dev, rawTs] of Object.entries(head.seen || {})) {
+              if (!dev || dev === clientIdRef.current) continue;
+              seen[dev] = Number(rawTs) || 0;
+            }
+            if (headNeedsFullPull(own, { ...head, seen })) {
+              void pullNowRef.current?.();
+              return;
+            }
+            // frontier মিলে গেছে — head-এর updated_at পর্যন্ত আমাদের data আপডেটেড
+            lastRemoteTsRef.current = Math.max(
+              lastRemoteTsRef.current,
+              Number(head.ts) || 0
+            );
+          })
+          .on("broadcast", { event: "sync_pull" }, () => {
+            // বড় change broadcast করা যায়নি — এখন full pull দরকার
+            void pullNowRef.current?.();
+          })
           .subscribe((status) => {
             if (status === "SUBSCRIBED") {
+              const isReconnect = hasSubscribedRef.current;
+              hasSubscribedRef.current = true;
               broadcastChannelRef.current = ch;
-              const queued = pendingDeltaRef.current;
-              pendingDeltaRef.current = null;
-              if (queued) broadcastDelta(queued);
+              const queued = pendingDeltasRef.current;
+              pendingDeltasRef.current = [];
+              for (const d of queued) {
+                try {
+                  void ch!.send({ type: "broadcast", event: "sync_delta", payload: d });
+                  lastSentDeltaTsRef.current = Math.max(
+                    lastSentDeltaTsRef.current,
+                    Number(d.ts) || 0
+                  );
+                } catch {
+                  pendingDeltasRef.current.push(d);
+                }
+              }
+              if (pendingPullNotifyRef.current) {
+                pendingPullNotifyRef.current = false;
+                try {
+                  void ch!.send({
+                    type: "broadcast",
+                    event: "sync_pull",
+                    payload: { ts: Date.now() },
+                  });
+                } catch {}
+              }
+              // reconnect-এ missed delta থাকতে পারে — একবার হালকা check
+              if (isReconnect) void checkRemoteRef.current?.();
+            } else if (
+              status === "CHANNEL_ERROR" ||
+              status === "TIMED_OUT" ||
+              status === "CLOSED"
+            ) {
+              broadcastChannelRef.current = null;
             }
           });
         broadcastChannelRef.current = ch;
       } catch {}
     }
 
-    // 2. Fast lightweight poll — শুধু ছোট updated_at চেক (৩.৫s), বদলালে তবেই full pull।
-    //    আগে প্রতি ৮s-এ পুরো 2.3MB নামাত, তাই sync ধীর ছিল।
+    // 2. Fallback poll — ৩০ সেকেন্ডে একবার শুধু ছোট updated_at check।
+    //    Realtime delta-ই instant path; poll শুধু missed message ধরার safety net।
+    //    (পুরনো code-এ প্রতি ৮s-এ পুরো 2.3MB নামত — Supabase Disk IO-র মূল কারণ)
     const checkRemote = async () => {
       if (document.visibilityState !== "visible") return;
-      if (pullingRef.current || pushingRef.current) return;
+      if (checkingHeadRef.current || pullingRef.current || pushingRef.current) return;
+      const nowMs = Date.now();
+      // focus/visibility বারবার এলেও ১০ সেকেন্ডে একবারের বেশি query নয়
+      if (nowMs - lastHeadCheckRef.current < 10_000) return;
+      lastHeadCheckRef.current = nowMs;
+      checkingHeadRef.current = true;
       const client = getSupabase();
-      if (!client) return;
+      if (!client) {
+        checkingHeadRef.current = false;
+        return;
+      }
       try {
         const head = await client
           .from("shops")
@@ -1158,24 +1603,30 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         if (head?.error) return;
         const remoteTs = Number(head?.data?.updated_at || 0);
         if (remoteTs > lastRemoteTsRef.current) {
+          // sync_head মিস হয়েছে বা অন্য device push করেছে — একবার full pull
           void pullNow();
         }
-      } catch {}
+      } catch {
+      } finally {
+        checkingHeadRef.current = false;
+      }
     };
+    checkRemoteRef.current = checkRemote;
     const syncInterval = setInterval(() => {
       void checkRemote();
-    }, 3500);
+    }, 30_000);
 
-    // 3. Window Focus & Visibility Listener (Syncs when you switch back to Laptop/Phone tab)
+    // 3. Window Focus & Visibility Listener — full 2.3MB pull নয়,
+    //    আগে হালকা timestamp check; unsynced edit থাকলে সরাসরি push।
     const onFocus = () => {
-      if (Date.now() - lastPush.current > 2000) {
-        void pullNow();
-      }
+      if (hasLocalEdits.current) void pushNow();
+      else if (Date.now() - lastPush.current > 2000) void checkRemote();
     };
     window.addEventListener("focus", onFocus);
     const onVisChange = () => {
       if (document.visibilityState === "visible" && Date.now() - lastPush.current > 2000) {
-        void pullNow();
+        if (hasLocalEdits.current) void pushNow();
+        else void checkRemote();
       } else if (document.visibilityState === "hidden" && hasLocalEdits.current) {
         // App background/close হওয়ার আগে unsynced edit cloud-এ flush
         void pushNow();
@@ -1199,7 +1650,7 @@ export function ShopProvider({ children }: { children: React.ReactNode }) {
         } catch {}
       }
     };
-  }, [pullNow, shopId, applyRemoteData, applyRemoteDelta, broadcastDelta]);
+  }, [pullNow, shopId, applyRemoteDelta]);
 
   return (
     <Ctx.Provider
