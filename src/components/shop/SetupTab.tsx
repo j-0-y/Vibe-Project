@@ -129,7 +129,7 @@ export default function SetupTab() {
     setIsSaving(true);
 
     // Vercel-এ filesystem read-only, তাই /api/config write শুধু best-effort।
-    // এটা await করলে settings sync 불필요하게 দেরি হয় — তাই fire-and-forget।
+    // এটা await করলে settings sync অকারণে দেরি হয় — তাই fire-and-forget।
     void fetch("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
